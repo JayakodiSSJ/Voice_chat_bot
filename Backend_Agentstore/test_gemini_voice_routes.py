@@ -4,6 +4,7 @@ import unittest
 import wave
 from unittest.mock import patch
 
+import requests
 from flask import Flask
 
 import auth_routes
@@ -80,14 +81,17 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         self.assertEqual(transcribe.call_args.kwargs["mime_type"], "audio/wav")
         self.assertEqual(transcribe.call_args.kwargs["language_code"], None)
 
-    def test_tts_returns_browser_playable_wav_and_selects_sinhala_voice(self):
+    def test_single_voice_mode_uses_one_gemini_voice_for_every_language(self):
         wav = make_wav()
         with (
             patch.dict(
                 os.environ,
                 {
                     "GEMINI_API_KEY": "test-key",
+                    "TTS_PROVIDER": "gemini",
+                    "GEMINI_TTS_VOICE": "single-voice",
                     "GEMINI_TTS_SINHALA_VOICE": "sinhala-voice",
+                    "GEMINI_TTS_ENGLISH_VOICE": "english-voice",
                 },
             ),
             patch.object(
@@ -96,21 +100,18 @@ class GeminiVoiceRouteTests(unittest.TestCase):
                 return_value=(wav, "audio/wav"),
             ) as synthesize,
         ):
-            response = self.client.post(
-                "/api/auth/voice/tts",
-                json={"text": "මට 10 GB package ekak ඕනේ."},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.mimetype, "audio/wav")
-        self.assertEqual(response.headers["X-Speech-Provider"], "gemini")
-        self.assertEqual(response.data, wav)
-        self.assertEqual(synthesize.call_args.kwargs["voice"], "sinhala-voice")
+            for text in ("ආයුබෝවන්.", "Hello there.", "மட 10 GB package ekak ඕනේ."):
+                response = self.client.post("/api/auth/voice/tts", json={"text": text, "voice": "other"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.mimetype, "audio/wav")
+                self.assertEqual(response.headers["X-Speech-Provider"], "gemini")
+                self.assertEqual(response.data, wav)
+                self.assertEqual(synthesize.call_args.kwargs["voice"], "single-voice")
 
     def test_sinhala_tts_endpoint_returns_local_piper_wav_without_changing_contract(self):
         wav = make_wav()
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto"}),
             patch(
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
@@ -135,7 +136,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         output = io.StringIO()
         wav = make_wav()
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto"}),
             patch(
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
@@ -157,7 +158,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
 
     def test_tts_rate_limit_errors_are_user_friendly_and_do_not_leak_provider_details(self):
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "ENGLISH_TTS_PROVIDER": "gemini"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "gemini"}),
             patch.object(
                 auth_routes.gemini_service,
                 "synthesize_speech",
@@ -180,7 +181,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
 
     def test_daily_tts_quota_is_classified_without_exposing_provider_details(self):
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "ENGLISH_TTS_PROVIDER": "gemini"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "gemini"}),
             patch.object(
                 auth_routes.gemini_service,
                 "synthesize_speech",
@@ -200,6 +201,79 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         self.assertIn("daily speech generation quota", response.get_json()["message"])
         self.assertEqual(response.headers["Retry-After"], "57315")
         self.assertNotIn("Free Tier", response.get_data(as_text=True))
+
+    def test_text_without_letters_uses_local_english_voice(self):
+        wav = make_wav()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("gemini_service.piper_english_tts.synthesize", return_value=wav) as piper_synthesize,
+            patch("gemini_service.requests.post") as gemini_request,
+        ):
+            response = self.client.post("/api/auth/voice/tts", json={"text": "1500."})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        piper_synthesize.assert_called_once_with("1500.")
+        gemini_request.assert_not_called()
+
+    def test_gemini_quota_falls_back_to_local_sinhala_voice(self):
+        wav = make_wav()
+        quota = GeminiAPIError("private provider detail", status_code=429, retry_after="57315")
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.object(auth_routes.gemini_service, "synthesize_speech", side_effect=quota),
+            patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav) as piper_synthesize,
+        ):
+            response = self.client.post(
+                "/api/auth/voice/tts",
+                json={"text": "මට superfast data package එකක් ඕනේ."},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "audio/wav")
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        self.assertEqual(response.data, wav)
+        piper_synthesize.assert_called_once_with("මට superfast ඩේටා පැකේජ් එකක් ඕනේ.")
+
+    def test_gemini_timeout_falls_back_to_local_voice(self):
+        wav = make_wav()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.object(auth_routes.gemini_service, "synthesize_speech", side_effect=requests.Timeout("slow")),
+            patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav),
+        ):
+            response = self.client.post("/api/auth/voice/tts", json={"text": "මට superfast එකක් ඕනේ."})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+
+    def test_tamil_quota_error_is_returned_because_no_local_tamil_voice_exists(self):
+        quota = GeminiAPIError("private provider detail", status_code=429, retry_after="2")
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.object(auth_routes.gemini_service, "synthesize_speech", side_effect=quota),
+            patch("gemini_service.piper_sinhala_tts.synthesize") as sinhala,
+            patch("gemini_service.piper_english_tts.synthesize") as english,
+        ):
+            response = self.client.post("/api/auth/voice/tts", json={"text": "வணக்கம்."})
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.get_json()["error"], "gemini_rate_limited")
+        sinhala.assert_not_called()
+        english.assert_not_called()
+
+    def test_gemini_not_configured_uses_local_fallback(self):
+        wav = make_wav()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav),
+            patch("gemini_service.requests.post") as gemini_request,
+        ):
+            response = self.client.post("/api/auth/voice/tts", json={"text": "මට superfast එකක් ඕනේ."})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        gemini_request.assert_not_called()
 
     def test_stt_rate_limit_response_includes_retry_after(self):
         with (
@@ -306,7 +380,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
 
     def test_local_piper_failure_returns_controlled_error(self):
         with (
-            patch.dict(os.environ, {}, clear=True),
+            patch.dict(os.environ, {"TTS_PROVIDER": "auto"}, clear=True),
             patch(
                 "gemini_service.piper_english_tts.synthesize",
                 side_effect=RuntimeError("The local Piper English voice model is not installed."),

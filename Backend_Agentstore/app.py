@@ -40,6 +40,11 @@ app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.getenv("AUTH_SECRET_KEY
 
 mail = Mail(app)
 
+# Load speech models in the background so the first voice request in each worker is fast.
+from voice_warmup import start_voice_warmup
+
+start_voice_warmup()
+
 
 def _cors_allowed_origins() -> list[str]:
     configured = [

@@ -45,6 +45,7 @@ from gemini_service import (
     MAX_AUDIO_BYTES,
     detect_transcript_language,
     gemini_service,
+    local_speech_fallback,
     select_tts_provider,
 )
 from whisper_stt_service import stt_provider, whisper_stt
@@ -298,6 +299,42 @@ _app_instance = None
 
 def _json_error(status: int, code: str, message: str):
     return jsonify({"error": code, "message": message}), status
+
+
+def _tts_failure_response(provider: str, exc: Exception):
+    if isinstance(exc, requests.Timeout):
+        return _json_error(504, "speech_synthesis_timeout", "Gemini took too long to generate speech. Please try again.")
+    if isinstance(exc, GeminiAPIError):
+        if exc.status_code == 429:
+            return _voice_quota_error(exc, "speech generation")
+        if exc.status_code in {400, 404}:
+            return _json_error(503, "speech_model_unavailable", "The configured Gemini speech model is unavailable.")
+        if exc.status_code in {401, 403}:
+            return _json_error(503, "gemini_not_configured", "Gemini voice access is not available for this API key.")
+    if provider in {"piper", "azure"}:
+        print(f"ERROR Piper speech synthesis failed: {exc}", flush=True)
+        return _json_error(502, "speech_synthesis_failed", "Local speech generation failed. Please try again.")
+    return _json_error(502, "speech_synthesis_failed", "Gemini could not generate speech. Please try again.")
+
+
+def _speech_response(audio_bytes: bytes, mime_type: str, provider: str):
+    response = Response(audio_bytes, mimetype=mime_type)
+    response.headers["X-Speech-Provider"] = provider
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _local_speech_fallback_response(text: str, reason: str):
+    """Answer with local Piper audio when Gemini is unavailable, or None if that is not possible."""
+    try:
+        audio = local_speech_fallback(text)
+    except RuntimeError as exc:
+        print(f"ERROR Local speech fallback failed: {exc}", flush=True)
+        return None
+    if audio is None:
+        return None
+    print(f"WARN Gemini speech unavailable ({reason}); used local Piper instead", flush=True)
+    return _speech_response(audio, "audio/wav", "piper")
 
 
 def _voice_quota_error(exc: GeminiAPIError, operation: str):
@@ -5012,6 +5049,9 @@ def register_auth_routes(app, mail) -> None:
 
         provider = select_tts_provider(text)
         if provider == "gemini" and not gemini_service.is_configured():
+            fallback = _local_speech_fallback_response(text, "not configured")
+            if fallback is not None:
+                return fallback
             return _json_error(
                 503,
                 "gemini_not_configured",
@@ -5032,21 +5072,8 @@ def register_auth_routes(app, mail) -> None:
         else:
             language = "unknown"
         print(f"INFO Voice TTS selected provider={provider} language={language}", flush=True)
-        voice_setting = (
-            "GEMINI_TTS_SINHALA_VOICE"
-            if contains_sinhala
-            else "GEMINI_TTS_TAMIL_VOICE"
-            if contains_tamil
-            else "GEMINI_TTS_ENGLISH_VOICE"
-        )
-        requested_voice = data.get("voice")
-        voice = (
-            requested_voice.strip()
-            if isinstance(requested_voice, str) and requested_voice.strip()
-            else os.getenv(voice_setting, "").strip()
-            or os.getenv("GEMINI_TTS_VOICE", "").strip()
-            or None
-        )
+        # One voice for every language so the agent never changes voice mid-conversation.
+        voice = os.getenv("GEMINI_TTS_VOICE", "").strip() or None
         try:
             audio_bytes, mime_type = gemini_service.synthesize_speech(
                 api_key=os.getenv("GEMINI_API_KEY", "").strip(),
@@ -5055,28 +5082,16 @@ def register_auth_routes(app, mail) -> None:
             )
         except ValueError as exc:
             return _json_error(400, "invalid_speech_text", str(exc))
-        except requests.Timeout:
-            return _json_error(504, "speech_synthesis_timeout", "Gemini took too long to generate speech. Please try again.")
-        except requests.RequestException:
-            return _json_error(502, "speech_synthesis_failed", "Gemini could not generate speech. Please try again.")
-        except GeminiAPIError as exc:
-            if exc.status_code == 429:
-                return _voice_quota_error(exc, "speech generation")
-            if exc.status_code in {400, 404}:
-                return _json_error(503, "speech_model_unavailable", "The configured Gemini speech model is unavailable.")
-            if exc.status_code in {401, 403}:
-                return _json_error(503, "gemini_not_configured", "Gemini voice access is not available for this API key.")
-            return _json_error(502, "speech_synthesis_failed", "Gemini could not generate speech. Please try again.")
-        except RuntimeError as exc:
-            if provider == "piper":
-                print(f"ERROR Piper speech synthesis failed: {exc}", flush=True)
-                return _json_error(502, "speech_synthesis_failed", "Local speech generation failed. Please try again.")
-            return _json_error(502, "speech_synthesis_failed", "Gemini could not generate speech. Please try again.")
+        except (requests.RequestException, RuntimeError) as exc:
+            # GeminiAPIError is a RuntimeError; quota, timeout and outages fall back to Piper.
+            if provider == "gemini":
+                reason = f"status {exc.status_code}" if isinstance(exc, GeminiAPIError) else type(exc).__name__
+                fallback = _local_speech_fallback_response(text, reason)
+                if fallback is not None:
+                    return fallback
+            return _tts_failure_response(provider, exc)
 
-        response = Response(audio_bytes, mimetype=mime_type)
-        response.headers["X-Speech-Provider"] = provider
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        return _speech_response(audio_bytes, mime_type, provider)
 
     @app.route("/api/auth/agent-configurations/<int:agent_id>/form-submissions", methods=["POST"])
     @app.route("/api/auth/custom-agents/<int:agent_id>/form-submissions", methods=["POST"])
@@ -6043,6 +6058,10 @@ def register_auth_routes(app, mail) -> None:
                     }
                 return jsonify(payload), 200
             except Exception as e:
+                import traceback
+
+                print(f"ERROR Custom agent chat failed: {type(e).__name__}: {e}", flush=True)
+                traceback.print_exc()
                 return _json_error(502, "custom_agent_chat_failed", str(e))
 
         auth_header = request.headers.get("Authorization") or ""
@@ -6092,6 +6111,9 @@ def register_auth_routes(app, mail) -> None:
                 "period_start": quota_usage.get("period_start"),
                 "period_end": quota_usage.get("period_end"),
             }
+        if not ok:
+            detail = payload.get("error") or payload.get("message") if isinstance(payload, dict) else payload
+            print(f"ERROR Agent chat failed: {str(detail)[:500]}", flush=True)
         return jsonify(payload), 200 if ok else 502
 
     @app.route("/api/auth/create-checkout-session", methods=["POST"])

@@ -12,13 +12,15 @@ import wave
 import requests
 from dotenv import load_dotenv
 
+from azure_speech_tts_service import azure_speech_tts
+from coqui_sinhala_tts_service import coqui_sinhala_tts
 from piper_tts_service import piper_english_tts, piper_sinhala_tts
 
 load_dotenv()
 
 TRANSCRIBE_MODEL_DEFAULT = "gemini-3.5-transcribe"
 TTS_MODEL_DEFAULT = "gemini-3.8-flash-lite-tts"
-TTS_VOICE_DEFAULT = "Aoede"
+TTS_VOICE_DEFAULT = "Charon"  # male Gemini prebuilt voice
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_AUDIO_DURATION_SECONDS = 30
 CUSTOM_VOCABULARY = ("SLT-MOBITEL", "Fiber", "Wi-Fi", "GB", "Mbps", "4G", "5G")
@@ -139,22 +141,22 @@ _SINHALA_TTS_LATIN_WORDS = {
 }
 
 
-def normalize_sinhala_tts_text(text: str) -> str | None:
-    has_sinhala = any("\u0d80" <= char <= "\u0dff" for char in text)
-    if not has_sinhala:
-        return None
-
+def _replace_known_latin_terms(text: str) -> str:
     def replace_term(match: re.Match[str]) -> str:
         term = match.group(0)
         if term.isdigit():
             return term
         return _SINHALA_TTS_LATIN_WORDS.get(term.lower(), term)
 
-    normalized_text = re.sub(
-        r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*",
-        replace_term,
-        text,
-    )
+    return re.sub(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", replace_term, text)
+
+
+def normalize_sinhala_tts_text(text: str) -> str | None:
+    has_sinhala = any("\u0d80" <= char <= "\u0dff" for char in text)
+    if not has_sinhala:
+        return None
+
+    normalized_text = _replace_known_latin_terms(text)
     if any(
         char.isalpha() and not "\u0d80" <= char <= "\u0dff"
         for char in normalized_text
@@ -176,13 +178,98 @@ def is_english_only_text(text: str) -> bool:
     return has_latin and not has_sinhala and not has_tamil
 
 
+def tts_routing_mode() -> str:
+    """Return "auto" (default: local Piper where possible) or "gemini" (every reply uses one Gemini voice).
+
+    Gemini speech is ~5 s per sentence and the free tier allows only 10 requests a day,
+    so local Piper is the default.
+    """
+    mode = os.getenv("TTS_PROVIDER", "").strip().lower()
+    return mode if mode in {"gemini", "auto"} else "auto"
+
+
 def select_tts_provider(text: str) -> str:
-    """Pick the speech engine for a reply: "piper" for local voices, otherwise "gemini"."""
+    """Pick the speech engine for a reply: "piper" for local voices, otherwise "gemini".
+
+    TTS_PROVIDER=gemini sends every reply to one Gemini voice so the voice never
+    changes, at the cost of speed and quota.
+    """
+    if tts_routing_mode() == "gemini":
+        return "gemini"
     if normalize_sinhala_tts_text(text) is not None:
-        return "piper"
-    if is_english_only_text(text) and english_tts_provider() == "piper":
+        engine = sinhala_tts_engine()
+        if engine == "azure":
+            return "azure"
+        if engine in {"coqui", "piper"}:
+            return "piper"
+        return "gemini"
+    has_sinhala = any("\u0d80" <= char <= "\u0dff" for char in text)
+    has_tamil = any("\u0b80" <= char <= "\u0bff" for char in text)
+    # English, or text with no letters at all (numbers, prices, times), uses the English voice.
+    if not has_sinhala and not has_tamil and english_tts_provider() == "piper":
         return "piper"
     return "gemini"
+
+
+def sinhala_tts_engine() -> str:
+    """Which engine speaks Sinhala-only replies; every option is a male voice.
+
+    SINHALA_TTS_ENGINE: "azure" (male si-LK-SameeraNeural, needs AZURE_SPEECH_KEY and
+    AZURE_SPEECH_REGION; the default once those are set), "piper" (local male
+    intellisr/sinhala-tts-piper-v1 voice; the default without Azure), "gemini" (male
+    Charon; slow and uses quota) or "coqui" (male, experimental; its speech was not
+    recognizable in testing).
+    """
+    engine = os.getenv("SINHALA_TTS_ENGINE", "").strip().lower()
+    if engine == "azure" and not azure_speech_tts.is_configured():
+        print("WARN SINHALA_TTS_ENGINE=azure but AZURE_SPEECH_KEY/REGION are not set; using Piper.", flush=True)
+        return "piper"
+    if engine == "coqui" and not coqui_sinhala_tts.is_installed():
+        print("WARN SINHALA_TTS_ENGINE=coqui but the model is not installed; using Piper.", flush=True)
+        return "piper"
+    if engine in {"azure", "coqui", "piper", "gemini"}:
+        return engine
+    return "azure" if azure_speech_tts.is_configured() else "piper"
+
+
+def sinhala_tts_voice():
+    """Return the local/dedicated Sinhala voice object, or None when Gemini (male) should speak."""
+    engine = sinhala_tts_engine()
+    if engine == "azure":
+        return azure_speech_tts
+    if engine == "coqui":
+        return coqui_sinhala_tts
+    if engine == "piper":
+        return piper_sinhala_tts
+    return None
+
+
+def local_speech_fallback(text: str) -> bytes | None:
+    """Speak text with local Piper when Gemini cannot; None when no local voice fits.
+
+    Only used in TTS_PROVIDER=auto. Sinhala text with English words Piper may not
+    pronounce well still beats a silent agent; Tamil has no local voice.
+    """
+    if tts_routing_mode() != "auto":
+        return None
+    if any("\u0b80" <= char <= "\u0bff" for char in text):
+        return None
+    if any("\u0d80" <= char <= "\u0dff" for char in text):
+        # With SINHALA_TTS_ENGINE=gemini there is no local voice, so fall back to local male Piper.
+        voice = sinhala_tts_voice() or piper_sinhala_tts
+        return voice.synthesize(_replace_known_latin_terms(text))
+    return piper_english_tts.synthesize(text)
+
+
+def silent_wav(duration_seconds: float = 0.25, sample_rate: int = 16000) -> bytes:
+    """A short mono 16-bit silent WAV."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(b"\x00\x00" * int(sample_rate * duration_seconds))
+    return buffer.getvalue()
 
 
 def _decode_tts_audio(audio_data: str, mime_type: str | None) -> tuple[bytes, str]:
@@ -447,10 +534,21 @@ class GeminiService:
         spoken_text = (text or "").strip()
         if not spoken_text:
             raise ValueError("Text is required for speech synthesis.")
-        piper_text = normalize_sinhala_tts_text(spoken_text)
-        if piper_text is not None:
-            return piper_sinhala_tts.synthesize(piper_text), "audio/wav"
-        if is_english_only_text(spoken_text) and english_tts_provider() == "piper":
+        if not any(char.isalnum() for char in spoken_text):
+            # Emoji- or punctuation-only chunks ("…", "😊") have nothing to say; Piper produced
+            # no audio and the 502 stopped the rest of the spoken reply.
+            return silent_wav(), "audio/wav"
+        selected = select_tts_provider(spoken_text)
+        if selected == "azure":
+            try:
+                return azure_speech_tts.synthesize(normalize_sinhala_tts_text(spoken_text) or spoken_text), "audio/wav"
+            except RuntimeError as exc:
+                # Continue to the male Gemini voice rather than fail or switch to a female voice.
+                print(f"WARN Azure Sinhala speech failed ({exc}); using Gemini.", flush=True)
+        elif selected == "piper":
+            piper_text = normalize_sinhala_tts_text(spoken_text)
+            if piper_text is not None:
+                return sinhala_tts_voice().synthesize(piper_text), "audio/wav"
             return piper_english_tts.synthesize(spoken_text), "audio/wav"
 
         model =_configured_value("GEMINI_TTS_MODEL", TTS_MODEL_DEFAULT)

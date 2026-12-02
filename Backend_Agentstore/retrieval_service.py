@@ -50,17 +50,72 @@ class RetrievalService:
     def collection_name(self, company_id: int) -> str:
         return company_kb_collection_id(company_id)
 
+    @staticmethod
+    def english_search_query(question: str, api_key: str) -> str | None:
+        """English version of a Sinhala/Tamil question for searching English content.
+
+        Matching a Sinhala question against English chunks scored lower than English to
+        English, so relevant chunks could fall under KB_MIN_SIMILARITY_SCORE. Returns None
+        when no translation is needed, it is disabled (KB_TRANSLATE_QUERIES=false) or fails.
+        """
+        if os.getenv("KB_TRANSLATE_QUERIES", "true").strip().lower() in {"0", "false", "no"}:
+            return None
+        if not any("඀" <= char <= "෿" or "஀" <= char <= "௿" for char in question):
+            return None
+        try:
+            translated = openai_service.call_text(
+                api_key=api_key,
+                model=os.getenv("KB_QUERY_TRANSLATION_MODEL", "").strip() or "gpt-4o-mini",
+                instructions=(
+                    "Translate the user's question into English so it can be used to search an English "
+                    "knowledge base about telecom products and services (SLT-MOBITEL). The question may be "
+                    "Sinhala, Tamil, Singlish or mixed. Keep product names, numbers and units unchanged. "
+                    "Output only the English question, nothing else."
+                ),
+                input_messages=[{"role": "user", "content": question}],
+                max_output_tokens=120,
+            )
+        except Exception as exc:  # Translation only improves search; never block it.
+            print(f"WARN KB query translation failed: {type(exc).__name__}: {exc}", flush=True)
+            return None
+        translated = (translated or "").strip().strip('"').strip()
+        if not translated or translated == question:
+            return None
+        print(f"INFO KB search also uses English query: {translated[:200]}", flush=True)
+        return translated
+
     def search_points(self, *, company_id: int, agent_id: int, question: str, top_k: int = 5):
         collection = self.collection_name(company_id)
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is required for knowledge-base retrieval.")
-        query_vector = openai_service.create_embeddings(
+        queries = [question]
+        english_query = self.english_search_query(question, api_key)
+        if english_query:
+            queries.append(english_query)
+        query_vectors = openai_service.create_embeddings(
             api_key=api_key,
             model=self.embedding_model,
-            inputs=[question],
+            inputs=queries,
             dimensions=self.vector_size,
-        )[0]
+        )
+        def score_of(point) -> float:
+            score = getattr(point, "score", None)
+            return float(score) if isinstance(score, (int, float)) else float("-inf")
+
+        # A chunk found by both queries keeps its best score.
+        best_by_id = {}
+        for query_vector in query_vectors:
+            for point in self._search_vector(collection, query_vector, agent_id, top_k):
+                key = getattr(point, "id", None)
+                key = id(point) if key is None else key
+                previous = best_by_id.get(key)
+                if previous is None or score_of(point) > score_of(previous):
+                    best_by_id[key] = point
+        ranked = sorted(best_by_id.values(), key=score_of, reverse=True)
+        return self._filter_by_similarity(ranked[:top_k])
+
+    def _search_vector(self, collection: str, query_vector, agent_id: int, top_k: int):
         query_filter = qdrant_models.Filter(
             must=[
                 qdrant_models.FieldCondition(
@@ -87,7 +142,7 @@ class RetrievalService:
                 with_payload=True,
                 with_vectors=False,
             )
-            return self._filter_by_similarity(points)
+            return list(points)
         except UnexpectedResponse as exc:
             search_error = exc
             if exc.status_code not in {404, 405, 410}:
@@ -106,7 +161,7 @@ class RetrievalService:
             if exc.status_code == 404:
                 return []
             raise search_error or exc from exc
-        return self._filter_by_similarity(response.points)
+        return list(response.points)
 
     def search(self, *, company_id: int, agent_id: int, question: str, top_k: int = 5) -> dict[str, Any]:
         result = self.search_points(

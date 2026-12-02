@@ -7,13 +7,18 @@ from unittest.mock import Mock, patch
 
 import requests
 
+import gemini_service
+
 from gemini_service import (
     MAX_AUDIO_BYTES,
     GeminiService,
     _decode_tts_audio,
     detect_transcript_language,
     normalize_sinhala_tts_text,
+    local_speech_fallback,
     select_tts_provider,
+    sinhala_tts_engine,
+    sinhala_tts_voice,
 )
 
 
@@ -194,6 +199,7 @@ class GeminiServiceTests(unittest.TestCase):
     def test_sinhala_only_synthesis_uses_local_piper_without_a_gemini_request(self):
         audio = make_wav(sample_rate=22050)
         with (
+            patch.dict(os.environ, {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=audio) as piper_synthesize,
             patch("gemini_service.requests.post") as post,
         ):
@@ -209,6 +215,7 @@ class GeminiServiceTests(unittest.TestCase):
     def test_sinhala_with_supported_package_terms_uses_local_piper(self):
         audio = make_wav(sample_rate=22050)
         with (
+            patch.dict(os.environ, {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=audio) as piper_synthesize,
             patch("gemini_service.requests.post") as post,
         ):
@@ -332,16 +339,98 @@ class GeminiServiceTests(unittest.TestCase):
         piper_synthesize.assert_called_once_with("Your 10 GB package costs Rs 1500.")
         post.assert_not_called()
 
-    def test_tts_provider_selection(self):
+    def test_tts_provider_selection_defaults_to_local_piper(self):
+        with patch.dict(os.environ, {"TTS_PROVIDER": "gemini"}, clear=True):
+            for text in ("Hello there", "ආයුබෝවන්", "මට superfast package එකක් ඕනේ", "வணக்கம்"):
+                self.assertEqual(select_tts_provider(text), "gemini")
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(select_tts_provider("Hello there"), "piper")
-            self.assertEqual(select_tts_provider("ආයුබෝවන්"), "piper")
+            self.assertEqual(select_tts_provider("ආයුබෝවන්"), "piper")  # local male Sinhala voice
             self.assertEqual(select_tts_provider("මට superfast package එකක් ඕනේ"), "gemini")
             self.assertEqual(select_tts_provider("வணக்கம்"), "gemini")
-        with patch.dict(os.environ, {"ENGLISH_TTS_PROVIDER": "gemini"}, clear=True):
+        with patch.dict(os.environ, {"TTS_PROVIDER": "auto", "ENGLISH_TTS_PROVIDER": "gemini"}, clear=True):
             self.assertEqual(select_tts_provider("Hello there"), "gemini")
+            # The English setting does not change the Sinhala voice.
             self.assertEqual(select_tts_provider("ආයුබෝවන්"), "piper")
 
+    def test_sinhala_uses_male_azure_voice_when_configured(self):
+        audio = make_wav(sample_rate=24000)
+        env = {"AZURE_SPEECH_KEY": "k", "AZURE_SPEECH_REGION": "southeastasia"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("gemini_service.azure_speech_tts.synthesize", return_value=audio) as azure_synthesize,
+            patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
+            patch("gemini_service.requests.post") as post,
+        ):
+            self.assertEqual(select_tts_provider("ආයුබෝවන්"), "azure")
+            result = self.service.synthesize_speech(api_key="", text="ආයුබෝවන්")
+
+        self.assertEqual(result, (audio, "audio/wav"))
+        azure_synthesize.assert_called_once_with("ආයුබෝවන්")
+        piper_synthesize.assert_not_called()
+        post.assert_not_called()
+
+    def test_azure_failure_falls_back_to_male_gemini_voice(self):
+        audio = make_wav()
+        response = api_response(
+            {"output_audio": {"data": base64.b64encode(audio).decode("ascii"), "mime_type": "audio/wav"}}
+        )
+        env = {"AZURE_SPEECH_KEY": "k", "AZURE_SPEECH_REGION": "southeastasia"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("gemini_service.azure_speech_tts.synthesize", side_effect=RuntimeError("down")),
+            patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
+            patch("gemini_service.requests.post", return_value=response) as post,
+        ):
+            self.service.synthesize_speech(api_key="test-key", text="ආයුබෝවන්")
+
+        piper_synthesize.assert_not_called()
+        self.assertEqual(
+            post.call_args.kwargs["json"]["generation_config"]["speech_config"],
+            [{"voice": "Charon"}],
+        )
+
+    def test_text_with_nothing_to_say_returns_silence_instead_of_failing(self):
+        with (
+            patch("gemini_service.piper_english_tts.synthesize") as english,
+            patch("gemini_service.piper_sinhala_tts.synthesize") as sinhala,
+        ):
+            for text in ("…", "😊", "?!"):
+                audio, mime_type = self.service.synthesize_speech(api_key="", text=text)
+                self.assertEqual(mime_type, "audio/wav")
+                with wave.open(io.BytesIO(audio), "rb") as wav_file:
+                    self.assertGreater(wav_file.getnframes(), 0)
+        english.assert_not_called()
+        sinhala.assert_not_called()
+
+    def test_default_sinhala_engine_without_azure_is_local_male_piper(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("gemini_service.piper_sinhala_tts.synthesize", return_value=b"wav") as piper_synthesize,
+        ):
+            self.assertEqual(sinhala_tts_engine(), "piper")
+            self.assertIs(sinhala_tts_voice(), gemini_service.piper_sinhala_tts)
+            self.assertEqual(local_speech_fallback("ආයුබෝවන්"), b"wav")
+        piper_synthesize.assert_called_once()
+
+
+    def test_single_voice_mode_sends_sinhala_to_male_gemini_voice(self):
+        audio = make_wav()
+        response = api_response(
+            {"output_audio": {"data": base64.b64encode(audio).decode("ascii"), "mime_type": "audio/wav"}}
+        )
+        with (
+            patch.dict(os.environ, {"TTS_PROVIDER": "gemini"}, clear=True),
+            patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
+            patch("gemini_service.requests.post", return_value=response) as post,
+        ):
+            self.service.synthesize_speech(api_key="test-key", text="ආයුබෝවන්")
+
+        piper_synthesize.assert_not_called()
+        self.assertEqual(
+            post.call_args.kwargs["json"]["generation_config"]["speech_config"],
+            [{"voice": "Charon"}],
+        )
 
 if __name__ == "__main__":
     unittest.main()

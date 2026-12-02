@@ -58,6 +58,9 @@ const SPEECH_START_MS = 180;
 const SILENCE_STOP_MS = 1000;
 const NO_SPEECH_STOP_MS = 8000;
 const MAX_RECORDING_MS = 20000;
+// Spoken when speech recognition returns nothing, so the agent never looks frozen.
+const NOT_HEARD_ENGLISH = "Sorry, I didn't catch that. Could you say it again?";
+const NOT_HEARD_SINHALA = "සමාවෙන්න, මට ඒක හරියට ඇහුණේ නැහැ. කරුණාකර නැවත කියන්න.";
 const computeRms = (dataArray) => {
   let sumSquares = 0;
   for (let i = 0; i < dataArray.length; i += 1) {
@@ -141,6 +144,8 @@ const VoiceAgentChat = ({ userRole }) => {
   const transcriptionRequestControllerRef = useRef(null);
   const speechRequestControllerRef = useRef(null);
   const resumeListeningTimeoutRef = useRef(null);
+  const emptyTranscriptStreakRef = useRef(0);
+  const lastHeardLanguageRef = useRef(null);
   const turnsRef = useRef([]);
   const agentRef = useRef(null);
   const formSessionRef = useRef(null);
@@ -833,10 +838,22 @@ const VoiceAgentChat = ({ userRole }) => {
       setServiceDisconnected(false);
       const heard = (data.text || "").trim();
       logVoiceDiagnostic("stt_succeeded", { transcriptPresent: Boolean(heard) });
+      if (data.language === "si-LK" || data.language === "en-US") {
+        lastHeardLanguageRef.current = data.language;
+      }
       if (!heard) {
-        resumeConversationListening();
+        // Say so once instead of staying silent (which looked like "no response"); repeated
+        // empty results, e.g. from background noise, stay quiet so the agent does not nag.
+        emptyTranscriptStreakRef.current += 1;
+        if (emptyTranscriptStreakRef.current === 1) {
+          const sinhala = language === "si" || (language === "auto" && lastHeardLanguageRef.current === "si-LK");
+          speak(sinhala ? NOT_HEARD_SINHALA : NOT_HEARD_ENGLISH, { autoListen: true });
+        } else {
+          resumeConversationListening();
+        }
         return;
       }
+      emptyTranscriptStreakRef.current = 0;
       void routeTranscript(heard);
     } catch (err) {
       if (sessionId !== voiceSessionIdRef.current || !continuousSessionRef.current) return;

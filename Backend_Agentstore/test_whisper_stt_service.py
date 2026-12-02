@@ -7,7 +7,18 @@ import wave
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from whisper_stt_service import WhisperSTT, stt_provider
+from whisper_stt_service import (
+    WhisperSTT,
+    auto_languages,
+    collapse_repeated_phrases,
+    stt_provider,
+    whisper_device,
+)
+
+
+import numpy as np
+
+DECODED_AUDIO = np.zeros(16000, dtype=np.float32)  # one second, as faster-whisper decodes it
 
 
 def make_wav(duration_seconds=1, sample_rate=16000):
@@ -20,16 +31,42 @@ def make_wav(duration_seconds=1, sample_rate=16000):
     return buffer.getvalue()
 
 
-def fake_model(texts):
+def fake_model(texts, language_probabilities=None):
     model = MagicMock()
     model.transcribe.return_value = (
         (SimpleNamespace(text=text) for text in texts),
         SimpleNamespace(language="si"),
     )
+    probabilities = language_probabilities or [("en", 0.6), ("si", 0.3)]
+    model.detect_language.return_value = (probabilities[0][0], probabilities[0][1], probabilities)
     return model
 
 
+class RepeatedPhraseTests(unittest.TestCase):
+    def test_decoder_loops_are_collapsed(self):
+        self.assertEqual(
+            collapse_repeated_phrases("මේ දවස් සබඳින් වටින් වටින් වටින් වටින් වටින් �"),
+            "මේ දවස් සබඳින් වටින්",
+        )
+        self.assertEqual(collapse_repeated_phrases("a b a b a b c"), "a b c")
+
+    def test_loops_inside_a_word_are_collapsed_but_numbers_are_kept(self):
+        self.assertEqual(collapse_repeated_phrases("අලෝ හෝ යින්ද්ද්ද්ද්ද්ද්ද්"), "අලෝ හෝ යින්ද්")
+        self.assertEqual(collapse_repeated_phrases("Call 0112222222 now"), "Call 0112222222 now")
+        self.assertEqual(collapse_repeated_phrases("Mississippi"), "Mississippi")
+
+    def test_normal_reduplication_is_kept(self):
+        self.assertEqual(collapse_repeated_phrases("හෙමින් හෙමින් යන්න"), "හෙමින් හෙමින් යන්න")
+        self.assertEqual(collapse_repeated_phrases("I think that that is fine"), "I think that that is fine")
+
+
 class WhisperSTTTests(unittest.TestCase):
+    def setUp(self):
+        # Decoding needs PyAV; the fake models only need a placeholder array.
+        decode = patch.object(WhisperSTT, "_decode_audio", return_value=DECODED_AUDIO)
+        decode.start()
+        self.addCleanup(decode.stop)
+
     def test_provider_defaults_to_local_whisper(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(stt_provider(), "whisper")
@@ -49,22 +86,74 @@ class WhisperSTTTests(unittest.TestCase):
         self.assertEqual(kwargs["language"], "si")
         self.assertIsNone(kwargs["hotwords"])
         self.assertEqual(kwargs["temperature"], 0.0)
-        self.assertEqual(kwargs["no_repeat_ngram_size"], 3)
+        # Repeated 3-gram blocking garbles Sinhala byte tokens, so it is off for Sinhala.
+        self.assertEqual(kwargs["no_repeat_ngram_size"], 0)
+        self.assertTrue(kwargs["vad_filter"])
 
-    def test_english_requests_are_biased_toward_package_vocabulary(self):
+    def test_package_hints_are_off_by_default(self):
         service = WhisperSTT()
         service._model = fake_model(["Fiber"])
 
-        service.transcribe(make_wav(), language_code="en-US")
+        with patch.dict(os.environ, {"WHISPER_HOTWORDS": ""}):
+            service.transcribe(make_wav(), language_code="en-US")
+        self.assertIsNone(service._model.transcribe.call_args.kwargs["hotwords"])
+        self.assertEqual(service._model.transcribe.call_args.kwargs["no_repeat_ngram_size"], 3)
+
+    def test_english_package_hints_can_be_enabled(self):
+        service = WhisperSTT()
+        service._model = fake_model(["Fiber"])
+
+        with patch.dict(os.environ, {"WHISPER_HOTWORDS": "true"}):
+            service.transcribe(make_wav(), language_code="en-US")
         self.assertIn("SLT-MOBITEL", service._model.transcribe.call_args.kwargs["hotwords"])
 
-    def test_auto_language_passes_none_to_whisper(self):
+    def test_transcript_too_long_for_the_recording_is_dropped(self):
+        service = WhisperSTT()
+        # One second of audio cannot hold this many words.
+        service._model = fake_model(["4G 5G 4G 3G 4K 4K 5G 3K 4T 4K 3K 5T 4T 3K 3T 116 136"])
+        self.assertEqual(service.transcribe(make_wav(), language_code="en-US"), "")
+
+        service._model = fake_model(["What do you know about SLT?"])
+        self.assertEqual(service.transcribe(make_wav(), language_code="en-US"), "What do you know about SLT?")
+
+    def test_auto_language_only_picks_sinhala_or_english(self):
+        service = WhisperSTT()
+        # Unrestricted detection would pick Hindi or Urdu here.
+        service._model = fake_model(["මට"], [("hi", 0.5), ("ur", 0.3), ("si", 0.1), ("en", 0.05)])
+
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": ""}):
+            self.assertEqual(service.transcribe(make_wav()), "මට")
+        kwargs = service._model.transcribe.call_args.kwargs
+        self.assertEqual(kwargs["language"], "si")
+        self.assertIsNone(kwargs["hotwords"])
+        self.assertIs(service._model.transcribe.call_args.args[0], DECODED_AUDIO)
+
+    def test_auto_english_is_detected(self):
+        service = WhisperSTT()
+        service._model = fake_model(["Hello"], [("en", 0.9), ("si", 0.01)])
+
+        service.transcribe(make_wav())
+        kwargs = service._model.transcribe.call_args.kwargs
+        self.assertEqual(kwargs["language"], "en")
+
+    def test_explicit_language_skips_detection(self):
         service = WhisperSTT()
         service._model = fake_model(["Hello"])
 
-        self.assertEqual(service.transcribe(make_wav()), "Hello")
-        self.assertIsNone(service._model.transcribe.call_args.kwargs["language"])
-        self.assertIsNone(service._model.transcribe.call_args.kwargs["hotwords"])
+        service.transcribe(make_wav(), language_code="en-US")
+        service._model.detect_language.assert_not_called()
+
+    def test_auto_languages_are_configurable(self):
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": ""}):
+            self.assertEqual(auto_languages(), ("si", "en"))
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": " SI, en ,ta "}):
+            self.assertEqual(auto_languages(), ("si", "en", "ta"))
+        service = WhisperSTT()
+        service._model = fake_model(["x"])
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": "si"}):
+            service.transcribe(make_wav())
+        self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "si")
+        service._model.detect_language.assert_not_called()
 
     def test_invalid_audio_is_rejected_before_transcription(self):
         service = WhisperSTT()
@@ -95,7 +184,7 @@ class WhisperSTTTests(unittest.TestCase):
             fake_module.WhisperModel = MagicMock(side_effect=lambda *a, **k: fake_model(["Hi"]))
             service = WhisperSTT()
             with (
-                patch.dict(os.environ, {"WHISPER_MODEL_PATH": model_dir}),
+                patch.dict(os.environ, {"WHISPER_MODEL_PATH": model_dir, "WHISPER_DEVICE": "cpu"}),
                 patch.dict(sys.modules, {"faster_whisper": fake_module}),
             ):
                 self.assertTrue(service.is_installed())
@@ -109,6 +198,42 @@ class WhisperSTTTests(unittest.TestCase):
         fake_module.WhisperModel.assert_called_once()
         self.assertEqual(fake_module.WhisperModel.call_args.args[0], model_dir)
         self.assertEqual(fake_module.WhisperModel.call_args.kwargs["device"], "cpu")
+
+    def _load_with_device(self, device_env, model_factory):
+        with tempfile.TemporaryDirectory() as model_dir:
+            open(os.path.join(model_dir, "model.bin"), "wb").close()
+            fake_module = ModuleType("faster_whisper")
+            fake_module.WhisperModel = MagicMock(side_effect=model_factory)
+            with (
+                patch.dict(os.environ, {"WHISPER_MODEL_PATH": model_dir, "WHISPER_DEVICE": device_env}),
+                patch.dict(sys.modules, {"faster_whisper": fake_module}),
+            ):
+                WhisperSTT()._load_model()
+        return fake_module.WhisperModel
+
+    def test_gpu_is_used_when_selected(self):
+        model_class = self._load_with_device("cuda", lambda *a, **k: fake_model(["Hi"]))
+        model_class.assert_called_once()
+        self.assertEqual(model_class.call_args.kwargs["device"], "cuda")
+        self.assertEqual(model_class.call_args.kwargs["compute_type"], "float16")
+
+    def test_falls_back_to_cpu_when_the_gpu_fails(self):
+        def factory(*_args, **kwargs):
+            if kwargs["device"] == "cuda":
+                raise RuntimeError("libcublas.so.12 not found")
+            return fake_model(["Hi"])
+
+        model_class = self._load_with_device("cuda", factory)
+        self.assertEqual([c.kwargs["device"] for c in model_class.call_args_list], ["cuda", "cpu"])
+
+    def test_auto_device_uses_cpu_without_cuda(self):
+        fake_ct2 = ModuleType("ctranslate2")
+        fake_ct2.get_cuda_device_count = lambda: 0
+        with patch.dict(os.environ, {"WHISPER_DEVICE": "auto"}), patch.dict(sys.modules, {"ctranslate2": fake_ct2}):
+            self.assertEqual(whisper_device(), "cpu")
+        fake_ct2.get_cuda_device_count = lambda: 1
+        with patch.dict(os.environ, {"WHISPER_DEVICE": ""}), patch.dict(sys.modules, {"ctranslate2": fake_ct2}):
+            self.assertEqual(whisper_device(), "cuda")
 
 
 if __name__ == "__main__":

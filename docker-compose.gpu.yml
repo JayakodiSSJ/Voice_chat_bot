@@ -1,0 +1,12 @@
+# Optional: give the backend the NVIDIA GPU so speech recognition (faster-whisper) runs on it.
+# Needs an NVIDIA driver and Docker GPU support (Docker Desktop with WSL 2 on Windows).
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.gpu.yml up -d
+services:
+  backend:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

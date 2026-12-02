@@ -1,0 +1,72 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from retrieval_service import RetrievalService
+
+
+def point(point_id, score, text):
+    return SimpleNamespace(id=point_id, score=score, payload={"text": text})
+
+
+class RetrievalTranslationTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"OPENAI_API_KEY": "test-key", "KB_MIN_SIMILARITY_SCORE": "0.60"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.service = RetrievalService()
+        self.service.client = MagicMock()
+
+    def test_sinhala_question_is_also_searched_in_english_and_results_merged(self):
+        # The Sinhala vector finds the package chunk below the floor; the English one above it.
+        by_vector = {
+            "si": [point("pkg", 0.41, "Fiber package Rs. 2500"), point("menu", 0.62, "Main menu")],
+            "en": [point("pkg", 0.78, "Fiber package Rs. 2500"), point("tv", 0.55, "PEO TV")],
+        }
+        self.service.client.search.side_effect = lambda **kw: by_vector[kw["query_vector"]]
+        with (
+            patch("retrieval_service.openai_service.call_text", return_value="I want to know about fiber packages") as translate,
+            patch("retrieval_service.openai_service.create_embeddings", return_value=["si", "en"]) as embed,
+        ):
+            points = self.service.search_points(
+                company_id=3, agent_id=3, question="මට ෆයිබර් පැකේජ ගැන දැනගන්න ඕනේ", top_k=5
+            )
+
+        translate.assert_called_once()
+        self.assertEqual(embed.call_args.kwargs["inputs"][1], "I want to know about fiber packages")
+        self.assertEqual([(p.id, p.score) for p in points], [("pkg", 0.78), ("menu", 0.62)])
+
+    def test_english_question_is_not_translated(self):
+        self.service.client.search.return_value = [point("pkg", 0.8, "Fiber")]
+        with (
+            patch("retrieval_service.openai_service.call_text") as translate,
+            patch("retrieval_service.openai_service.create_embeddings", return_value=["en"]) as embed,
+        ):
+            points = self.service.search_points(company_id=3, agent_id=3, question="Fiber packages?")
+
+        translate.assert_not_called()
+        self.assertEqual(embed.call_args.kwargs["inputs"], ["Fiber packages?"])
+        self.assertEqual([p.id for p in points], ["pkg"])
+
+    def test_failed_translation_still_searches_the_original_question(self):
+        self.service.client.search.return_value = [point("pkg", 0.7, "Fiber")]
+        with (
+            patch("retrieval_service.openai_service.call_text", side_effect=RuntimeError("timeout")),
+            patch("retrieval_service.openai_service.create_embeddings", return_value=["si"]) as embed,
+        ):
+            points = self.service.search_points(company_id=3, agent_id=3, question="ෆයිබර් පැකේජ")
+
+        self.assertEqual(embed.call_args.kwargs["inputs"], ["ෆයිබර් පැකේජ"])
+        self.assertEqual([p.id for p in points], ["pkg"])
+
+    def test_translation_can_be_disabled(self):
+        with patch.dict(os.environ, {"KB_TRANSLATE_QUERIES": "false"}), patch(
+            "retrieval_service.openai_service.call_text"
+        ) as translate:
+            self.assertIsNone(RetrievalService.english_search_query("ෆයිබර් පැකේජ", "test-key"))
+        translate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

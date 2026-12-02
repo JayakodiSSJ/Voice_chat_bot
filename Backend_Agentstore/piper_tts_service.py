@@ -9,8 +9,8 @@ from pathlib import Path
 from piper import PiperVoice
 
 
-DEFAULT_MODEL_PATH = "/app/models/si_LK-sinhala-medium.onnx"
-DEFAULT_ENGLISH_MODEL_PATH = "/app/models/en_US-lessac-medium.onnx"
+DEFAULT_MODEL_PATH = "/app/models/piper-sinhala.onnx"
+DEFAULT_ENGLISH_MODEL_PATH = "/app/models/piper-english.onnx"
 
 
 class PiperTTS:
@@ -39,13 +39,18 @@ class PiperTTS:
             self._voice = PiperVoice.load(str(model_path), config_path=str(config_path))
         return self._voice
 
+    def synthesis_config(self):
+        """Per-voice Piper settings; None keeps the model's own defaults."""
+        return None
+
     def synthesize(self, text: str) -> bytes:
         if not text.strip():
             raise ValueError("Text is required.")
 
         with self._lock:
             voice = self._load_voice()
-            chunks = iter(voice.synthesize(text))
+            config = self.synthesis_config()
+            chunks = iter(voice.synthesize(text) if config is None else voice.synthesize(text, syn_config=config))
             first_chunk = next(chunks, None)
             if first_chunk is None or not first_chunk.audio_int16_bytes:
                 raise RuntimeError(f"Piper did not generate any {self._language_name} speech audio.")
@@ -65,12 +70,31 @@ class PiperTTS:
             return audio
 
 
+def _float_env(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 class PiperSinhalaTTS(PiperTTS):
     def __init__(self) -> None:
         super().__init__(
             env_name="PIPER_SINHALA_MODEL_PATH",
             default_path=DEFAULT_MODEL_PATH,
             language_name="Sinhala",
+        )
+
+    def synthesis_config(self):
+        """Slightly slower, steadier speech. In testing (Sinhala Whisper read-back) this cut
+        character errors from ~13-45% (the defaults sometimes garbled a sentence) to ~9.5%."""
+        from piper import SynthesisConfig
+
+        return SynthesisConfig(
+            length_scale=_float_env("PIPER_SINHALA_LENGTH_SCALE", 1.1),
+            noise_scale=_float_env("PIPER_SINHALA_NOISE_SCALE", 0.4),
+            noise_w_scale=_float_env("PIPER_SINHALA_NOISE_W_SCALE", 0.5),
         )
 
 

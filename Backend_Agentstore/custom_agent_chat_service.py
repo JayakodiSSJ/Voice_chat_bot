@@ -1212,6 +1212,8 @@ Speaking style:
 - Keep most spoken replies to 1-3 short sentences; answer directly and ask a brief follow-up only when useful.
 - Avoid markdown, headings, tables, URLs, and long lists. Explain necessary lists in natural spoken language.
 - Never claim to be human.
+- Reply in exactly ONE language, the language of the user's latest message: English question -> English only; Sinhala (Unicode or Singlish) question -> Sinhala Unicode only. Do not mix languages in one reply; only unavoidable product names and units (SLT-MOBITEL, GB, Mbps, 4G, 5G, Wi-Fi, Fiber) may stay in English.
+- The reference material may be in a different language than the question. Translate the facts into the reply language instead of copying its wording.
 """
             if response_mode == "voice"
             else """

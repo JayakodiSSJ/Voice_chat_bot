@@ -176,16 +176,25 @@ Common backend environment variables include:
 | `GEMINI_API_KEY` | Server-side Gemini Developer API key for STT and TTS | Required for voice features |
 | `GEMINI_TRANSCRIBE_MODEL` | Gemini speech transcription model | `gemini-3.5-transcribe` |
 | `GEMINI_TTS_MODEL` | Gemini TTS model for English and code-mixed responses | `gemini-3.8-flash-lite-tts` |
-| `GEMINI_TTS_SINHALA_VOICE` | Optional Gemini prebuilt voice for unsupported Sinhala code-mixing | `Aoede` |
-| `GEMINI_TTS_ENGLISH_VOICE` | Optional Gemini prebuilt voice for English responses | `Aoede` |
-| `GEMINI_TTS_VOICE` | Legacy shared Gemini voice override | `Aoede` |
-| `PIPER_SINHALA_MODEL_PATH` | Local Piper Sinhala ONNX voice path | `/app/models/si_LK-sinhala-medium.onnx` |
-| `ENGLISH_TTS_PROVIDER` | English speech engine: local `piper` or `gemini` | `piper` |
-| `PIPER_ENGLISH_MODEL_PATH` | Local Piper English ONNX voice path | `/app/models/en_US-lessac-medium.onnx` |
+| `TTS_PROVIDER` | `auto`: local Piper for Sinhala-only and English-only text, Gemini for mixed and Tamil text; `gemini`: every reply uses one Gemini voice (slow, and the free tier allows 10 requests a day) | `auto` |
+| `GEMINI_TTS_VOICE` | Gemini prebuilt voice for every language Gemini speaks | `Charon` (male) |
+| `PIPER_SINHALA_MODEL_PATH` | Local Piper Sinhala ONNX voice path | `/app/models/piper-sinhala.onnx` (`intellisr/sinhala-tts-piper-v1`, male) |
+| `SINHALA_TTS_ENGINE` | Sinhala-only speech, male voices only by default: `azure` (male `si-LK-SameeraNeural`; default when `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` are set), `piper` (local male `intellisr/sinhala-tts-piper-v1`; default otherwise), `gemini` (male Charon; slow, uses quota) or `coqui` (male, experimental, see below) | auto |
+| `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | Azure AI Speech credentials for the male Sinhala voice (e.g. region `southeastasia`) | None |
+| `AZURE_SPEECH_SINHALA_VOICE` | Azure Sinhala voice name | `si-LK-SameeraNeural` |
+| `COQUI_SINHALA_SPEAKER` | Speaker name in the Coqui Sinhala model (`mettananda` is male) | `mettananda` |
+| `COQUI_SINHALA_MODEL_DIR` | Folder holding the Coqui Sinhala model files | `/app/models/sinhala-coqui` |
+| `ENGLISH_TTS_PROVIDER` | With `TTS_PROVIDER=auto`, English speech engine: local `piper` or `gemini` | `piper` |
+| `PIPER_ENGLISH_MODEL_PATH` | Local Piper English ONNX voice path | `/app/models/piper-english.onnx` (`en_US-john-medium`, male) |
 | `STT_PROVIDER` | Speech-to-text engine: local `whisper` or `gemini` | `whisper` |
 | `WHISPER_MODEL_PATH` | Local faster-whisper (CTranslate2) model directory | `/app/models/whisper` |
 | `WHISPER_COMPUTE_TYPE` | faster-whisper CPU precision | `int8` |
-| `WHISPER_CPU_THREADS` | CPU threads per Whisper transcription | `4` |
+| `WHISPER_AUTO_LANGUAGES` | Languages the voice screen's Auto mode may detect (comma-separated Whisper codes) | `si,en` |
+| `KB_TRANSLATE_QUERIES` | Also search the knowledge base with an English translation of Sinhala/Tamil questions (one extra small OpenAI call). Sinhala questions scored ~0.17 against English chunks, ~0.40 once translated | `true` |
+| `KB_QUERY_TRANSLATION_MODEL` | Model used for that translation | `gpt-4o-mini` |
+| `WHISPER_DEVICE` | Speech recognition device: `auto` (GPU when the container can see one, else CPU), `cuda` or `cpu` | `auto` |
+| `WHISPER_CPU_THREADS` | CPU threads per Whisper transcription (Sinhala: 10.4 s with 4, 7.1 s with 8 on a 16-core CPU) | `8` |
+| `PIPER_SINHALA_LENGTH_SCALE` / `PIPER_SINHALA_NOISE_SCALE` / `PIPER_SINHALA_NOISE_W_SCALE` | Sinhala Piper speed and steadiness (slower, steadier speech was clearest in testing) | `1.1` / `0.4` / `0.5` |
 | `WHISPER_BEAM_SIZE` | Whisper decoding beam size (lower is faster) | `5` |
 | `WEB_CRAWL_BROWSER` | Website crawling with headless Chromium: `auto` (only for pages whose plain HTML has little text, e.g. React/Vue/Nuxt sites, or that refuse plain requests), `always`, or `never`. A website source can override it with `"browser"` in its crawl settings | `auto` |
 | `WEB_CRAWL_BROWSER_MIN_CHARS` | In `auto` mode, pages with less plain text than this are re-read in the browser | `1000` |
@@ -208,13 +217,45 @@ The frontend uses `REACT_APP_API_URL` when provided and otherwise sends requests
 ### Voice assistant setup and manual checks
 
 By default, voice runs locally with no Gemini usage limits: speech-to-text uses a
-faster-whisper model (`Systran/faster-whisper-small`, MIT) and English replies use
-the Piper `en_US-lessac-medium` voice. Both are downloaded when the backend image is
-built. To try a different Whisper model, such as a Sinhala fine-tune in CTranslate2
-format, rebuild with `--build-arg WHISPER_MODEL_REPO=<huggingface-repo>`. Set
-`STT_PROVIDER=gemini` or `ENGLISH_TTS_PROVIDER=gemini` to return to the Gemini routes
-described below. Mixed Sinhala/English replies with unlisted English terms, and
-Tamil replies, still use Gemini TTS.
+Sinhala fine-tune of Whisper small (`janiduchamika/whisper-small-sinhala-general-185k`,
+Apache-2.0, converted to CTranslate2 during the image build) and English replies use
+the male Piper `en_US-john-medium` voice (public domain data). The stock multilingual
+small model could not recognize Sinhala and guessed Hindi, Urdu or Portuguese, so the
+agent replied in those languages. The fine-tune still transcribes English. When the
+voice screen is on Auto, only the languages in `WHISPER_AUTO_LANGUAGES` (default
+`si,en`) can be detected. To use another Hugging Face Whisper checkpoint, rebuild with
+`--build-arg WHISPER_HF_MODEL=<repo> --build-arg WHISPER_HF_REVISION=<commit>`. Set
+`STT_PROVIDER=gemini` to return to the Gemini transcription route described below.
+
+Sinhala speech recognition is slow on a CPU (Whisper writes Sinhala as many small
+tokens): a 3-second phrase took about 7 s on a plugged-in 16-core laptop and 14-26 s on
+battery. With an NVIDIA GPU, start the stack with the GPU override so recognition runs
+on the GPU (the image includes the CUDA 12 cuBLAS/cuDNN libraries; build with
+`--build-arg INSTALL_CUDA=false` to leave them out):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.gpu.yml up -d --build
+```
+
+If the GPU or its libraries are unavailable, recognition falls back to the CPU and logs
+a warning. When recognition returns nothing, the voice screen says "Sorry, I didn't
+catch that" once (in Sinhala when Sinhala is selected or was last heard) instead of
+staying silent.
+
+Speech output defaults to `TTS_PROVIDER=auto`: English-only replies use the local
+male Piper voice, Sinhala-only replies use the male Azure `si-LK-SameeraNeural` voice when Azure keys are set, otherwise the local male Piper voice `intellisr/sinhala-tts-piper-v1` (GPL-3.0, speaker Ashoka Weerawardhana, dataset by Access to Success Organization; respect the dataset and speaker terms), and
+mixed or Tamil replies use the male Gemini `Charon` voice. An experimental male Sinhala
+voice (`deathlegionteam/sinhala-tts-vits`, speaker `mettananda`, Apache-2.0) is
+available with `INSTALL_COQUI_SINHALA=true` and `SINHALA_TTS_ENGINE=coqui`, but in
+testing a Sinhala speech recognizer could not understand any of its 16 speakers
+(over 200% character errors), so it is off by default. In the same test the intellisr
+voice had about 10% character errors and a 125 Hz median pitch (male range); the previous
+`chan4lk/piper-tts-sinhala` voice had 27% and 234 Hz (female range).
+That model has no digits in its vocabulary, so numbers are spelled out in Sinhala
+words first. To try another English voice, rebuild with
+`--build-arg PIPER_ENGLISH_VOICE_PATH=en/en_US/norman/medium/en_US-norman-medium`.
+`TTS_PROVIDER=gemini` sends everything to one Gemini voice, but it takes about 5 s per
+sentence and the free tier allows only 10 speech requests a day.
 
 The voice screen uses the Gemini Developer API's `gemini-3.5-transcribe` model
 for transcription. Sinhala responses, including recognized package terms such

@@ -1,0 +1,11 @@
+# Male Sinhala voice (SINHALA_TTS_ENGINE=coqui, the default when installed).
+# Install the CPU build of torch first:
+#   pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+# torch 2.9+ makes Coqui require torchcodec (FFmpeg libraries), so stay on 2.8.
+coqui-tts==0.27.5
+# Coqui 0.27 imports helpers that transformers 5 removed.
+transformers>=4.43,<5
+# Coqui imports six without declaring it.
+six
+safetensors
+numpy
