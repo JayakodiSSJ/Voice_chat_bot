@@ -196,15 +196,19 @@ def select_tts_provider(text: str) -> str:
     """
     if tts_routing_mode() == "gemini":
         return "gemini"
-    if normalize_sinhala_tts_text(text) is not None:
+    has_sinhala = any("\u0d80" <= char <= "\u0dff" for char in text)
+    has_tamil = any("\u0b80" <= char <= "\u0bff" for char in text)
+    if has_sinhala and not has_tamil:
+        # Every Sinhala sentence, including ones with English words ("router", "Netflix"),
+        # stays on the Sinhala voice. Sending those to Gemini hit its daily quota and waited
+        # ~6.5 s per sentence before failing; the local voice says English words with a
+        # Sri Lankan accent instead.
         engine = sinhala_tts_engine()
         if engine == "azure":
             return "azure"
         if engine in {"coqui", "piper"}:
             return "piper"
         return "gemini"
-    has_sinhala = any("\u0d80" <= char <= "\u0dff" for char in text)
-    has_tamil = any("\u0b80" <= char <= "\u0bff" for char in text)
     # English, or text with no letters at all (numbers, prices, times), uses the English voice.
     if not has_sinhala and not has_tamil and english_tts_provider() == "piper":
         return "piper"
@@ -546,9 +550,9 @@ class GeminiService:
                 # Continue to the male Gemini voice rather than fail or switch to a female voice.
                 print(f"WARN Azure Sinhala speech failed ({exc}); using Gemini.", flush=True)
         elif selected == "piper":
-            piper_text = normalize_sinhala_tts_text(spoken_text)
-            if piper_text is not None:
-                return sinhala_tts_voice().synthesize(piper_text), "audio/wav"
+            if any("඀" <= char <= "෿" for char in spoken_text):
+                voice = sinhala_tts_voice() or piper_sinhala_tts
+                return voice.synthesize(_replace_known_latin_terms(spoken_text)), "audio/wav"
             return piper_english_tts.synthesize(spoken_text), "audio/wav"
 
         model =_configured_value("GEMINI_TTS_MODEL", TTS_MODEL_DEFAULT)

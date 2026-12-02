@@ -179,7 +179,8 @@ class GeminiServiceTests(unittest.TestCase):
             patch("gemini_service.requests.post", return_value=response) as post,
             patch.dict(
                 os.environ,
-                {"GEMINI_TTS_MODEL": "gemini-3.8-flash-lite-tts"},
+                # Single-voice mode is the remaining way Sinhala reaches Gemini.
+                {"GEMINI_TTS_MODEL": "gemini-3.8-flash-lite-tts", "TTS_PROVIDER": "gemini"},
             ),
         ):
             result_audio, mime_type = self.service.synthesize_speech(
@@ -346,7 +347,8 @@ class GeminiServiceTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(select_tts_provider("Hello there"), "piper")
             self.assertEqual(select_tts_provider("ආයුබෝවන්"), "piper")  # local male Sinhala voice
-            self.assertEqual(select_tts_provider("මට superfast package එකක් ඕනේ"), "gemini")
+            # Sinhala with English words stays on the local Sinhala voice (no Gemini quota).
+            self.assertEqual(select_tts_provider("මට superfast package එකක් ඕනේ"), "piper")
             self.assertEqual(select_tts_provider("வணக்கம்"), "gemini")
         with patch.dict(os.environ, {"TTS_PROVIDER": "auto", "ENGLISH_TTS_PROVIDER": "gemini"}, clear=True):
             self.assertEqual(select_tts_provider("Hello there"), "gemini")

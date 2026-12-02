@@ -216,11 +216,26 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         piper_synthesize.assert_called_once_with("1500.")
         gemini_request.assert_not_called()
 
+    def test_sinhala_with_english_words_uses_local_voice_without_gemini(self):
+        wav = make_wav()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav) as piper_synthesize,
+        ):
+            response = self.client.post("/api/auth/voice/tts", json={"text": "ඔබේ router එක restart කරන්න."})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        piper_synthesize.assert_called_once_with("ඔබේ router එක restart කරන්න.")
+        gemini_request.assert_not_called()
+
     def test_gemini_quota_falls_back_to_local_sinhala_voice(self):
         wav = make_wav()
         quota = GeminiAPIError("private provider detail", status_code=429, retry_after="57315")
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            # Gemini chosen for Sinhala on purpose; its failure must still fall back locally.
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "SINHALA_TTS_ENGINE": "gemini"}, clear=True),
             patch.object(auth_routes.gemini_service, "synthesize_speech", side_effect=quota),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav) as piper_synthesize,
         ):
@@ -238,7 +253,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
     def test_gemini_timeout_falls_back_to_local_voice(self):
         wav = make_wav()
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "SINHALA_TTS_ENGINE": "gemini"}, clear=True),
             patch.object(auth_routes.gemini_service, "synthesize_speech", side_effect=requests.Timeout("slow")),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav),
         ):
