@@ -10,6 +10,15 @@ from gemini_service import CUSTOM_VOCABULARY, _validate_wav_audio
 
 
 DEFAULT_WHISPER_MODEL_PATH = "/app/models/whisper"
+# Stock multilingual Whisper "base" used only to tell English from other speech. The Sinhala
+# fine-tune labels accented or slightly noisy English as Sinhala (en=0.00-0.02 on real
+# microphones) and then writes it out as Sinhala gibberish.
+DEFAULT_WHISPER_LID_MODEL_PATH = "/app/models/whisper-lid"
+# Stock English-only Whisper small. English speech uses it when installed: it is faster and more
+# accurate on English than the Sinhala fine-tune, which is kept for Sinhala.
+DEFAULT_WHISPER_EN_MODEL_PATH = "/app/models/whisper-en"
+# The stock model scored English 0.57-0.98 and Sinhala at most 0.07 for "en", even with noise.
+DEFAULT_ENGLISH_THRESHOLD = 0.3
 DEFAULT_AUTO_LANGUAGES = ("si", "en")
 WHISPER_SAMPLE_RATE = 16000
 
@@ -55,6 +64,29 @@ def collapse_repeated_phrases(text: str) -> str:
 MAX_WORDS_PER_SECOND = 5
 
 
+def english_threshold() -> float:
+    try:
+        value = float(os.getenv("WHISPER_ENGLISH_THRESHOLD", str(DEFAULT_ENGLISH_THRESHOLD)))
+    except ValueError:
+        return DEFAULT_ENGLISH_THRESHOLD
+    return value if 0.0 < value < 1.0 else DEFAULT_ENGLISH_THRESHOLD
+
+
+def _speech_only(audio):
+    """The audio with silence removed (Silero VAD), so detection hears speech, not room noise."""
+    import numpy as np
+
+    try:
+        from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
+
+        chunks, _metadata = collect_chunks(audio, get_speech_timestamps(audio, VadOptions()))
+        speech = np.concatenate(chunks) if chunks else audio
+    except Exception:  # VAD is an improvement only; detect on the whole recording instead.
+        return audio
+    # Under half a second of speech is too little to detect a language from.
+    return speech if len(speech) >= WHISPER_SAMPLE_RATE // 2 else audio
+
+
 def _hotwords_enabled() -> bool:
     return os.getenv("WHISPER_HOTWORDS", "").strip().lower() in {"1", "true", "yes"}
 
@@ -95,8 +127,12 @@ def whisper_device() -> str:
 class WhisperSTT:
     """Local faster-whisper transcription; the model is loaded once per process."""
 
+    _NOT_LOADED = object()
+
     def __init__(self) -> None:
         self._model = None
+        self._detector = self._NOT_LOADED
+        self._english = self._NOT_LOADED
         self._lock = threading.Lock()
 
     @staticmethod
@@ -109,34 +145,74 @@ class WhisperSTT:
     def is_installed(self) -> bool:
         return (self.model_path() / "model.bin").is_file()
 
+    @staticmethod
+    def english_model_path() -> Path:
+        return Path(
+            os.getenv("WHISPER_EN_MODEL_PATH", DEFAULT_WHISPER_EN_MODEL_PATH).strip()
+            or DEFAULT_WHISPER_EN_MODEL_PATH
+        )
+
+    def _load_english(self):
+        """The dedicated English model, or None (then the main model transcribes English too)."""
+        if self._english is self._NOT_LOADED:
+            self._english = None
+            if (self.english_model_path() / "model.bin").is_file():
+                self._english = self._create_model(str(self.english_model_path()), "English speech recognition")
+        return self._english
+
+    @staticmethod
+    def detector_path() -> Path:
+        return Path(
+            os.getenv("WHISPER_LID_MODEL_PATH", DEFAULT_WHISPER_LID_MODEL_PATH).strip()
+            or DEFAULT_WHISPER_LID_MODEL_PATH
+        )
+
+    def _load_detector(self):
+        """The language-detection model, or None when it is not installed (then the main model detects)."""
+        if self._detector is self._NOT_LOADED:
+            self._detector = None
+            if (self.detector_path() / "model.bin").is_file():
+                self._detector = self._create_model(str(self.detector_path()), "language detection")
+            else:
+                print(
+                    f"WARN Whisper language-detection model not found at {self.detector_path()}; "
+                    "Auto mode uses the speech model, which often mistakes English for Sinhala.",
+                    flush=True,
+                )
+        return self._detector
+
+    @staticmethod
+    def _create_model(model_path: str, purpose: str):
+        from faster_whisper import WhisperModel
+
+        if whisper_device() == "cuda":
+            try:
+                # Sinhala needs many decoder steps; on the GPU a phrase takes well under
+                # a second instead of 7-26 s on a (battery-throttled) laptop CPU.
+                model = WhisperModel(
+                    model_path,
+                    device="cuda",
+                    compute_type=os.getenv("WHISPER_GPU_COMPUTE_TYPE", "").strip() or "float16",
+                )
+                print(f"INFO Whisper {purpose} running on the GPU (CUDA).", flush=True)
+                return model
+            except Exception as exc:  # Missing CUDA libraries or no usable GPU.
+                print(f"WARN Whisper GPU unavailable ({type(exc).__name__}: {exc}); using CPU.", flush=True)
+        model = WhisperModel(
+            model_path,
+            device="cpu",
+            compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "").strip() or "int8",
+            cpu_threads=_positive_int("WHISPER_CPU_THREADS", 8),
+        )
+        print(f"INFO Whisper {purpose} running on the CPU.", flush=True)
+        return model
+
     def _load_model(self):
         if self._model is None:
             if not self.is_installed():
                 raise RuntimeError("The local Whisper speech recognition model is not installed.")
-            # Imported lazily so the rest of the backend does not require faster-whisper.
-            from faster_whisper import WhisperModel
-
-            model_path = str(self.model_path())
-            if whisper_device() == "cuda":
-                try:
-                    # Sinhala needs many decoder steps; on the GPU a phrase takes well under
-                    # a second instead of 7-26 s on a (battery-throttled) laptop CPU.
-                    self._model = WhisperModel(
-                        model_path,
-                        device="cuda",
-                        compute_type=os.getenv("WHISPER_GPU_COMPUTE_TYPE", "").strip() or "float16",
-                    )
-                    print("INFO Whisper running on the GPU (CUDA).", flush=True)
-                    return self._model
-                except Exception as exc:  # Missing CUDA libraries or no usable GPU.
-                    print(f"WARN Whisper GPU unavailable ({type(exc).__name__}: {exc}); using CPU.", flush=True)
-            self._model = WhisperModel(
-                model_path,
-                device="cpu",
-                compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "").strip() or "int8",
-                cpu_threads=_positive_int("WHISPER_CPU_THREADS", 8),
-            )
-            print("INFO Whisper running on the CPU.", flush=True)
+            # faster-whisper is imported lazily so the rest of the backend does not require it.
+            self._model = self._create_model(str(self.model_path()), "speech recognition")
         return self._model
 
     def warm_up(self) -> None:
@@ -144,13 +220,28 @@ class WhisperSTT:
         (loading plus GPU initialisation took ~16 s on first use in each worker)."""
         import numpy as np
 
+        # Silence makes the Sinhala model hallucinate; with faster-whisper's default temperature
+        # fallback ladder the warm-up decode never finished (thousands of CPU-seconds per worker)
+        # while holding the lock, so every /voice/stt request hit gunicorn's timeout. A few greedy
+        # tokens are enough to initialise the decoder.
+        bounded = dict(
+            beam_size=1, vad_filter=False, condition_on_previous_text=False,
+            temperature=0.0, without_timestamps=True, max_new_tokens=8,
+        )
         with self._lock:
             model = self._load_model()
             segments, _info = model.transcribe(
-                np.zeros(WHISPER_SAMPLE_RATE, dtype=np.float32), language="si", beam_size=1,
-                vad_filter=False, condition_on_previous_text=False,
+                np.zeros(WHISPER_SAMPLE_RATE, dtype=np.float32), language="si", **bounded
             )
             list(segments)
+            english = self._load_english()
+            if english is not None:
+                list(english.transcribe(
+                    np.zeros(WHISPER_SAMPLE_RATE, dtype=np.float32), language="en", **bounded
+                )[0])
+            detector = self._load_detector()
+            if detector is not None:
+                detector.detect_language(audio=np.zeros(WHISPER_SAMPLE_RATE, dtype=np.float32))
 
     def transcribe(self, audio_bytes: bytes, language_code: str | None = None) -> str:
         if not audio_bytes:
@@ -163,13 +254,19 @@ class WhisperSTT:
             model = self._load_model()
             audio = self._decode_audio(audio_bytes)
             if language is None:
-                language = self._detect_allowed_language(model, audio)
+                language = self._detect_allowed_language(model, audio, self._load_detector())
             else:
                 print(f"INFO Whisper language chosen on the voice screen: {language}", flush=True)
+            if language == "en":
+                english_model = self._load_english()
+                if english_model is not None:
+                    model = english_model
             segments, _info = model.transcribe(
                 audio,
                 language=language,
-                beam_size=_positive_int("WHISPER_BEAM_SIZE", 5),
+                # Sinhala keeps a wide beam (accuracy); English is clear enough for a single greedy pass,
+                # which is several times faster.
+                beam_size=_positive_int("WHISPER_BEAM_SIZE_EN", 1) if language == "en" else _positive_int("WHISPER_BEAM_SIZE", 5),
                 # Off by default: on unclear audio the Sinhala-tuned model filled transcripts with
                 # the hint words ("Mbps 4G 5G 5G"). WHISPER_HOTWORDS=true re-enables them (English only).
                 hotwords=" ".join(CUSTOM_VOCABULARY) if language == "en" and _hotwords_enabled() else None,
@@ -204,12 +301,30 @@ class WhisperSTT:
         return decode_audio(io.BytesIO(audio_bytes), sampling_rate=WHISPER_SAMPLE_RATE)
 
     @staticmethod
-    def _detect_allowed_language(model, audio) -> str:
-        """Pick the most likely language among auto_languages() only."""
+    def _detect_allowed_language(model, audio, detector=None) -> str:
+        """Pick the most likely language among auto_languages() only.
+
+        The stock detector decides "English or not"; the speech model picks among the rest,
+        because the stock model often hears noisy Sinhala as Hindi or Urdu.
+        """
         allowed = auto_languages()
         if len(allowed) == 1:
             return allowed[0]
-        _language, _probability, all_probabilities = model.detect_language(audio=audio)
+        speech = _speech_only(audio)
+        if detector is not None and "en" in allowed:
+            english = dict(detector.detect_language(audio=speech)[2]).get("en", 0.0)
+            is_english = english >= english_threshold()
+            print(
+                f"INFO Whisper English check: en={english:.3f} (threshold {english_threshold():.2f})"
+                f" -> {'en' if is_english else 'not English'}",
+                flush=True,
+            )
+            if is_english:
+                return "en"
+            allowed = tuple(code for code in allowed if code != "en")
+            if len(allowed) == 1:
+                return allowed[0]
+        _language, _probability, all_probabilities = model.detect_language(audio=speech)
         scores = dict(all_probabilities)
         chosen = max(allowed, key=lambda code: scores.get(code, 0.0))
         summary = " ".join(f"{code}={scores.get(code, 0.0):.3f}" for code in allowed)

@@ -8,6 +8,7 @@ import { createPcmWavRecorder, stopAudioPlayback } from "./voice/audioUtils";
 import { createVoiceActivityDetector } from "./voice/voiceActivity";
 import { fetchTtsWithRetry, quotaErrorMessage } from "./voice/voiceRequests";
 import { splitIntoSpeechChunks } from "./voice/speechChunks";
+import { readSseEvents } from "./voice/sseEvents";
 import { URL } from "../urls";
 import { getToken } from "../auth/authClient";
 import "./VoiceAgentChat.css";
@@ -55,12 +56,15 @@ const isAgentExpired = (agent) => {
 // hang open forever if the mic picks up constant background noise.
 const SPEECH_RMS_THRESHOLD = 0.015;
 const SPEECH_START_MS = 180;
-const SILENCE_STOP_MS = 1000;
+const SILENCE_STOP_MS = 700;
 const NO_SPEECH_STOP_MS = 8000;
 const MAX_RECORDING_MS = 20000;
 // Spoken when speech recognition returns nothing, so the agent never looks frozen.
 const NOT_HEARD_ENGLISH = "Sorry, I didn't catch that. Could you say it again?";
 const NOT_HEARD_SINHALA = "සමාවෙන්න, මට ඒක හරියට ඇහුණේ නැහැ. කරුණාකර නැවත කියන්න.";
+const NO_ANSWER_ENGLISH = "Sorry, I don't have an answer for that.";
+const NO_ANSWER_SINHALA = "සමාවෙන්න, ඒකට මට පිළිතුරක් නැහැ.";
+const VOICE_LANGUAGE_KEY = "voiceLanguage";
 const computeRms = (dataArray) => {
   let sumSquares = 0;
   for (let i = 0; i < dataArray.length; i += 1) {
@@ -126,7 +130,21 @@ const VoiceAgentChat = ({ userRole }) => {
   const [agentState, setAgentState] = useState("idle");
   const [conversationActive, setConversationActive] = useState(false);
   const [serviceDisconnected, setServiceDisconnected] = useState(false);
-  const [language, setLanguage] = useState("auto");
+  const [language, setLanguage] = useState(() => {
+    try {
+      return window.localStorage.getItem(VOICE_LANGUAGE_KEY) === "si" ? "si" : "en";
+    } catch {
+      return "en";
+    }
+  });
+  const chooseLanguage = (code) => {
+    setLanguage(code);
+    try {
+      window.localStorage.setItem(VOICE_LANGUAGE_KEY, code);
+    } catch {
+      /* the choice just is not remembered */
+    }
+  };
   const [turns, setTurns] = useState([]);
   const [error, setError] = useState("");
   const [formSession, setFormSession] = useState(null);
@@ -145,7 +163,7 @@ const VoiceAgentChat = ({ userRole }) => {
   const speechRequestControllerRef = useRef(null);
   const resumeListeningTimeoutRef = useRef(null);
   const emptyTranscriptStreakRef = useRef(0);
-  const lastHeardLanguageRef = useRef(null);
+  const streamSupportedRef = useRef(true);
   const turnsRef = useRef([]);
   const agentRef = useRef(null);
   const formSessionRef = useRef(null);
@@ -343,11 +361,16 @@ const VoiceAgentChat = ({ userRole }) => {
     return sessionId;
   };
 
-  const speak = async (text, { autoListen = false, onEnd = null } = {}) => {
+  const speakFeed = async (feed, { autoListen = false, onEnd = null } = {}) => {
     const sessionId = voiceSessionIdRef.current;
     const sessionIsCurrent = () => sessionId === voiceSessionIdRef.current;
     // Speak sentence by sentence: the first chunk plays while later chunks are synthesized.
-    const chunks = splitIntoSpeechChunks(text);
+    // `feed(push, signal)` adds chunks as they become available (a streamed answer) or all at once.
+    const chunks = [];
+    let feedDone = false;
+    let feedError = null;
+    let notify = null;
+    let playIndex = 0;
     const finish = () => {
       if (!sessionIsCurrent()) return;
       speechActiveRef.current = false;
@@ -356,11 +379,6 @@ const VoiceAgentChat = ({ userRole }) => {
       else setAgentState("idle");
       onEnd?.();
     };
-    if (!chunks.length) {
-      finish();
-      return;
-    }
-
     speechActiveRef.current = true;
     const releaseAudioUrl = () => {
       if (audioObjectUrlRef.current) {
@@ -466,11 +484,36 @@ const VoiceAgentChat = ({ userRole }) => {
       }
       releaseAudioUrl();
 
-      logVoiceDiagnostic("tts_chunks", { count: chunks.length });
-      requestChunk(0);
-      requestChunk(1);
+      logVoiceDiagnostic("tts_stream_started");
+      const push = (chunkText) => {
+        const chunk = String(chunkText || "").trim();
+        if (!chunk) return;
+        chunks.push(chunk);
+        // Start synthesizing at once for the chunk being played and the next one.
+        if (chunks.length - 1 <= playIndex + 1) requestChunk(chunks.length - 1);
+        notify?.();
+      };
+      signal.addEventListener("abort", () => notify?.(), { once: true });
+      Promise.resolve()
+        .then(() => feed(push, signal))
+        .catch((err) => {
+          feedError = err;
+        })
+        .finally(() => {
+          feedDone = true;
+          notify?.();
+        });
 
-      for (let index = 0; index < chunks.length; index += 1) {
+      for (let index = 0; ; index += 1) {
+        playIndex = index;
+        while (index >= chunks.length && !feedDone && !signal.aborted) {
+          await new Promise((resolve) => {
+            notify = resolve;
+          });
+          notify = null;
+        }
+        if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        if (index >= chunks.length) break;
         const audioBlob = await requestChunk(index);
         if (!sessionIsCurrent()) return;
         // Synthesize the following chunk while this one plays.
@@ -487,6 +530,7 @@ const VoiceAgentChat = ({ userRole }) => {
         await playChunk(audioEl, audioBlob);
         if (!sessionIsCurrent()) return;
       }
+      if (feedError) throw feedError;
       logVoiceDiagnostic("playback_completed", { chunks: chunks.length });
       finish();
     } catch (err) {
@@ -513,6 +557,11 @@ const VoiceAgentChat = ({ userRole }) => {
       }
     }
   };
+  const speak = (text, options) =>
+    speakFeed(async (push) => {
+      splitIntoSpeechChunks(text).forEach(push);
+    }, options);
+
   const reportError = (message, { resumeListening = true } = {}) => {
     const text = message || "Something went wrong.";
     setError(text);
@@ -521,6 +570,86 @@ const VoiceAgentChat = ({ userRole }) => {
     } else {
       setAgentState("error");
     }
+  };
+
+  // Streams the answer: each sentence is spoken as soon as the server has written it.
+  // Returns false (nothing spoken) when this agent has to use the standard chat call instead.
+  const streamVoiceAnswer = async ({ question, chatSessionId, history, requestController, sessionId }) => {
+    const jwt = getToken();
+    logVoiceDiagnostic("chat_stream_started");
+    const response = await fetch(URL.VOICE_CHAT_STREAM, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+      },
+      body: JSON.stringify({
+        agent_id: Number(agentId),
+        chat_session_id: chatSessionId,
+        question,
+        history,
+        language,
+      }),
+      signal: requestController.signal,
+    });
+    if (sessionId !== voiceSessionIdRef.current) return true;
+    if (response.status === 409 || response.status === 405 || response.status === 404) {
+      // Tool-using agents (or an older server) use the standard chat call.
+      if (response.status !== 404) streamSupportedRef.current = false;
+      return false;
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      if (response.status >= 500) setServiceDisconnected(true);
+      if (response.status === 429) {
+        const error = new Error(quotaErrorMessage(data, response.headers?.get?.("Retry-After")));
+        error.status = response.status;
+        error.quotaExceeded = true;
+        throw error;
+      }
+      throw new Error(apiErrorMessage(data, response.status));
+    }
+    setServiceDisconnected(false);
+
+    let assembled = "";
+    let turnAdded = false;
+    await speakFeed(
+      async (push, speechSignal) => {
+        const stop = () => requestController.abort();
+        speechSignal.addEventListener("abort", stop, { once: true });
+        try {
+          for await (const event of readSseEvents(response)) {
+            if (sessionId !== voiceSessionIdRef.current) return;
+            if (event.event === "sentence" && event.text) {
+              assembled = assembled ? `${assembled} ${event.text}` : event.text;
+              const shown = assembled;
+              if (!turnAdded) {
+                turnAdded = true;
+                setTurns((prev) => [...prev, { role: "assistant", text: shown }]);
+              } else {
+                setTurns((prev) =>
+                  prev.length ? [...prev.slice(0, -1), { ...prev[prev.length - 1], text: shown }] : prev
+                );
+              }
+              push(event.text);
+            } else if (event.event === "error") {
+              throw new Error(event.message || "I'm having a little trouble answering that. Please try again.");
+            } else if (event.event === "done" && event.chat_session_id) {
+              activeChatIdRef.current = event.chat_session_id;
+            }
+          }
+          if (!assembled) {
+            const fallback = language === "si" ? NO_ANSWER_SINHALA : NO_ANSWER_ENGLISH;
+            setTurns((prev) => [...prev, { role: "assistant", text: fallback }]);
+            push(fallback);
+          }
+        } finally {
+          speechSignal.removeEventListener("abort", stop);
+        }
+      },
+      { autoListen: true }
+    );
+    return true;
   };
 
   const sendVoiceMessage = async (text) => {
@@ -544,6 +673,11 @@ const VoiceAgentChat = ({ userRole }) => {
         content: turn.text,
       }));
 
+      if (streamSupportedRef.current) {
+        const streamed = await streamVoiceAnswer({ question, chatSessionId, history, requestController, sessionId });
+        if (streamed) return;
+      }
+
       logVoiceDiagnostic("chat_request_started");
       const response = await fetch(URL.CHAT, {
         method: "POST",
@@ -560,6 +694,7 @@ const VoiceAgentChat = ({ userRole }) => {
           database_profile_name: null,
           history,
           response_mode: "voice",
+          language,
           shown_form_ids: [],
           dismissed_form_ids: [],
         }),
@@ -803,7 +938,7 @@ const VoiceAgentChat = ({ userRole }) => {
     try {
       const formData = new FormData();
       formData.append("audio", wavBlob, "voice-input.wav");
-      if (language !== "auto") formData.append("language", language);
+      formData.append("language", language);
 
       const jwt = getToken();
       logVoiceDiagnostic("stt_request_started");
@@ -838,16 +973,12 @@ const VoiceAgentChat = ({ userRole }) => {
       setServiceDisconnected(false);
       const heard = (data.text || "").trim();
       logVoiceDiagnostic("stt_succeeded", { transcriptPresent: Boolean(heard) });
-      if (data.language === "si-LK" || data.language === "en-US") {
-        lastHeardLanguageRef.current = data.language;
-      }
       if (!heard) {
         // Say so once instead of staying silent (which looked like "no response"); repeated
         // empty results, e.g. from background noise, stay quiet so the agent does not nag.
         emptyTranscriptStreakRef.current += 1;
         if (emptyTranscriptStreakRef.current === 1) {
-          const sinhala = language === "si" || (language === "auto" && lastHeardLanguageRef.current === "si-LK");
-          speak(sinhala ? NOT_HEARD_SINHALA : NOT_HEARD_ENGLISH, { autoListen: true });
+          speak(language === "si" ? NOT_HEARD_SINHALA : NOT_HEARD_ENGLISH, { autoListen: true });
         } else {
           resumeConversationListening();
         }
@@ -1174,12 +1305,12 @@ const VoiceAgentChat = ({ userRole }) => {
                 key={lang.code}
                 type="button"
                 className={`voice-agent-language-btn${language === lang.code ? " active" : ""}`}
-                onClick={() => setLanguage(lang.code)}
+                onClick={() => chooseLanguage(lang.code)}
                 disabled={agentState === "recording" || agentState === "processing"}
                 title={lang.nativeLabel}
                 aria-label={`Speech language: ${lang.nativeLabel}`}
               >
-                {lang.flag}
+                {lang.badge}
               </button>
             ))}
           </div>

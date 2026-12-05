@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextvars
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from dotenv import load_dotenv
@@ -36,16 +38,25 @@ class RetrievalService:
             return 0.60
         return min(1.0, max(-1.0, score))
 
-    def _filter_by_similarity(self, points):
+    def _filter_by_similarity(self, points, min_score: float | None = None):
+        floor = self.min_similarity_score if min_score is None else min_score
         filtered = []
         for point in points:
             try:
                 score = float(getattr(point, "score", None))
             except (TypeError, ValueError):
                 continue
-            if score >= self.min_similarity_score:
+            if score >= floor:
                 filtered.append(point)
         return filtered
+
+    @property
+    def skip_translation_score(self) -> float:
+        """Best score at which the English-translated search is not waited for."""
+        try:
+            return float(os.getenv("KB_SKIP_TRANSLATION_SCORE", "0.75"))
+        except (TypeError, ValueError):
+            return 0.75
 
     def collection_name(self, company_id: int) -> str:
         return company_kb_collection_id(company_id)
@@ -68,8 +79,9 @@ class RetrievalService:
                 model=os.getenv("KB_QUERY_TRANSLATION_MODEL", "").strip() or "gpt-4o-mini",
                 instructions=(
                     "Translate the user's question into English so it can be used to search an English "
-                    "knowledge base about telecom products and services (SLT-MOBITEL). The question may be "
-                    "Sinhala, Tamil, Singlish or mixed. Keep product names, numbers and units unchanged. "
+                    "knowledge base of business and personal documents. The question may be "
+                    "Sinhala, Tamil, Singlish or mixed, and may come from speech recognition with small mistakes. "
+                    "Keep names, numbers and units unchanged. "
                     "Output only the English question, nothing else."
                 ),
                 input_messages=[{"role": "user", "content": question}],
@@ -84,36 +96,73 @@ class RetrievalService:
         print(f"INFO KB search also uses English query: {translated[:200]}", flush=True)
         return translated
 
-    def search_points(self, *, company_id: int, agent_id: int, question: str, top_k: int = 5):
+    def search_points(
+        self,
+        *,
+        company_id: int,
+        agent_id: int,
+        question: str,
+        top_k: int = 5,
+        min_score: float | None = None,
+    ):
         collection = self.collection_name(company_id)
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is required for knowledge-base retrieval.")
-        queries = [question]
-        english_query = self.english_search_query(question, api_key)
-        if english_query:
-            queries.append(english_query)
-        query_vectors = openai_service.create_embeddings(
-            api_key=api_key,
-            model=self.embedding_model,
-            inputs=queries,
-            dimensions=self.vector_size,
-        )
+
+        def embed(texts: list[str]):
+            return openai_service.create_embeddings(
+                api_key=api_key,
+                model=self.embedding_model,
+                inputs=texts,
+                dimensions=self.vector_size,
+            )
+
+        def translated_vector():
+            english_query = self.english_search_query(question, api_key)
+            return embed([english_query])[0] if english_query else None
+
         def score_of(point) -> float:
             score = getattr(point, "score", None)
             return float(score) if isinstance(score, (int, float)) else float("-inf")
 
-        # A chunk found by both queries keeps its best score.
-        best_by_id = {}
-        for query_vector in query_vectors:
-            for point in self._search_vector(collection, query_vector, agent_id, top_k):
-                key = getattr(point, "id", None)
-                key = id(point) if key is None else key
-                previous = best_by_id.get(key)
-                if previous is None or score_of(point) > score_of(previous):
-                    best_by_id[key] = point
+        def search(vector):
+            return self._search_vector(collection, vector, agent_id, top_k)
+
+        # The English version of a Sinhala question is translated and embedded in a second thread
+        # while the question itself is searched. When the question alone already matches well
+        # (Sinhala documents, or a clear Sinhala question) the translation is not waited for,
+        # which saves about a second on every Sinhala turn.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            # The worker runs in a copy of this context so token usage is still recorded.
+            translated = pool.submit(contextvars.copy_context().run, translated_vector)
+            best_by_id = {}
+
+            def collect(points) -> None:
+                # A chunk found by both queries keeps its best score.
+                for point in points:
+                    key = getattr(point, "id", None)
+                    key = id(point) if key is None else key
+                    previous = best_by_id.get(key)
+                    if previous is None or score_of(point) > score_of(previous):
+                        best_by_id[key] = point
+
+            collect(search(embed([question])[0]))
+            if best_by_id and max(score_of(p) for p in best_by_id.values()) >= self.skip_translation_score:
+                extra = None
+            else:
+                try:
+                    extra = translated.result()
+                except Exception as exc:  # Translation only improves search; never block it.
+                    print(f"WARN KB translated search failed: {type(exc).__name__}: {exc}", flush=True)
+                    extra = None
+            if extra is not None:
+                collect(search(extra))
+        finally:
+            pool.shutdown(wait=False)
         ranked = sorted(best_by_id.values(), key=score_of, reverse=True)
-        return self._filter_by_similarity(ranked[:top_k])
+        return self._filter_by_similarity(ranked[:top_k], min_score)
 
     def _search_vector(self, collection: str, query_vector, agent_id: int, top_k: int):
         query_filter = qdrant_models.Filter(

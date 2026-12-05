@@ -15,6 +15,7 @@ export const URL = {
     VOICE_READY: `${BASE_URL}/auth/voice/ready`,
     VOICE_STT: `${BASE_URL}/auth/voice/stt`,
     VOICE_TTS: `${BASE_URL}/auth/voice/tts`,
+    VOICE_CHAT_STREAM: `${BASE_URL}/auth/voice/chat-stream`,
 
     AUTH_LOGIN: `${BASE_URL}/auth/login`,
     AUTH_AZURE_LOGIN: `${BASE_URL}/auth/azure-login`,

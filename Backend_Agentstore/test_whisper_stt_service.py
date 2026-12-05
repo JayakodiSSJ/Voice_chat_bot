@@ -66,6 +66,10 @@ class WhisperSTTTests(unittest.TestCase):
         decode = patch.object(WhisperSTT, "_decode_audio", return_value=DECODED_AUDIO)
         decode.start()
         self.addCleanup(decode.stop)
+        # No separate language-detection model unless a test provides one.
+        detector_path = patch.dict(os.environ, {"WHISPER_LID_MODEL_PATH": "/missing/whisper-lid"})
+        detector_path.start()
+        self.addCleanup(detector_path.stop)
 
     def test_provider_defaults_to_local_whisper(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -135,6 +139,40 @@ class WhisperSTTTests(unittest.TestCase):
         service.transcribe(make_wav())
         kwargs = service._model.transcribe.call_args.kwargs
         self.assertEqual(kwargs["language"], "en")
+
+    def test_detector_finds_english_the_sinhala_model_mislabels(self):
+        service = WhisperSTT()
+        # The Sinhala fine-tune hears accented English as Sinhala.
+        service._model = fake_model(["Hello, can you hear me?"], [("si", 0.97), ("en", 0.002)])
+        service._detector = fake_model([], [("en", 0.6), ("cy", 0.1), ("si", 0.0)])
+
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": ""}):
+            service.transcribe(make_wav())
+        self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "en")
+        service._model.detect_language.assert_not_called()
+
+    def test_sinhala_stays_sinhala_when_the_detector_is_unsure_about_english(self):
+        service = WhisperSTT()
+        service._model = fake_model(["මට"], [("si", 0.7), ("en", 0.0)])
+        # Noisy Sinhala: the stock model guesses Hindi and gives English only a little.
+        service._detector = fake_model([], [("hi", 0.4), ("en", 0.07), ("si", 0.02)])
+
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": ""}):
+            service.transcribe(make_wav())
+        self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "si")
+
+    def test_speech_model_picks_among_the_other_languages(self):
+        service = WhisperSTT()
+        service._model = fake_model(["x"], [("ta", 0.6), ("si", 0.3), ("en", 0.0)])
+        service._detector = fake_model([], [("hi", 0.5), ("en", 0.1)])
+
+        with patch.dict(os.environ, {"WHISPER_AUTO_LANGUAGES": "si,en,ta"}):
+            service.transcribe(make_wav())
+        self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "ta")
+
+    def test_missing_detector_falls_back_to_the_speech_model(self):
+        service = WhisperSTT()
+        self.assertIsNone(service._load_detector())
 
     def test_explicit_language_skips_detection(self):
         service = WhisperSTT()

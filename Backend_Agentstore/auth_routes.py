@@ -49,7 +49,7 @@ from gemini_service import (
     select_tts_provider,
 )
 from whisper_stt_service import stt_provider, whisper_stt
-from token_usage import TokenUsageCollector, capture_token_usage
+from token_usage import TokenUsageCollector, capture_token_usage, use_token_collector
 from agent_deployment_service import agent_deployment_service
 from custom_agent_chat_service import custom_agent_chat_service
 from agent_whatsapp_access_service import (
@@ -4980,10 +4980,12 @@ def register_auth_routes(app, mail) -> None:
 
         if use_whisper:
             try:
+                stt_started = time.perf_counter()
                 transcript = whisper_stt.transcribe(
                     audio_bytes,
                     language_code=language_choices[selected_language],
                 )
+                print(f"TIMING stt {selected_language}: {time.perf_counter() - stt_started:.2f}s", flush=True)
             except ValueError as exc:
                 return _json_error(422, "speech_not_recognized", str(exc))
             except Exception as exc:  # Model missing, decode failure, or runtime error.
@@ -5812,6 +5814,8 @@ def register_auth_routes(app, mail) -> None:
         if not isinstance(history, list):
             history = []
         response_mode = "voice" if data.get("response_mode") == "voice" else "text"
+        voice_language = str(data.get("language") or "").strip().lower()
+        voice_language = voice_language if voice_language in {"en", "si"} and response_mode == "voice" else None
         shown_form_ids = data.get("shown_form_ids") or []
         dismissed_form_ids = data.get("dismissed_form_ids") or []
         if not isinstance(shown_form_ids, list):
@@ -5918,6 +5922,7 @@ def register_auth_routes(app, mail) -> None:
                         database_profile_name=database_profile_name,
                         response_mode=response_mode,
                         top_k=int(top_k or 5),
+                        language=voice_language,
                     ),
                 )
                 if recorded_usage:
@@ -6115,6 +6120,208 @@ def register_auth_routes(app, mail) -> None:
             detail = payload.get("error") or payload.get("message") if isinstance(payload, dict) else payload
             print(f"ERROR Agent chat failed: {str(detail)[:500]}", flush=True)
         return jsonify(payload), 200 if ok else 502
+
+    @app.route("/api/auth/voice/chat-stream", methods=["POST"])
+    @require_auth(app)
+    def voice_chat_stream():
+        """Voice chat turn streamed as server-sent events, one sentence at a time.
+
+        The screen starts speaking the first sentence while the rest is still being written.
+        Same checks, quota metering and chat history as /api/auth/chat. Agents that use forms,
+        APIs, databases or MCP tools get 409 "voice_stream_unavailable" and the screen uses
+        /api/auth/chat for them instead.
+        Body: {"agent_id", "question", "history", "language": "en"|"si", "chat_session_id"}.
+        """
+        data = request.get_json(silent=True) or {}
+        agent_code = str(data.get("agent_id") or data.get("agent_code") or "").strip()
+        question = (data.get("question") or "").strip()
+        history = data.get("history") if isinstance(data.get("history"), list) else []
+        language = str(data.get("language") or "").strip().lower()
+        language = language if language in {"en", "si"} else None
+        if not agent_code:
+            return _json_error(400, "missing_agent", "agent_id is required.")
+        if not question:
+            return _json_error(400, "missing_question", "question is required.")
+        chat_session_id = None
+        if data.get("chat_session_id") not in (None, ""):
+            try:
+                chat_session_id = int(data.get("chat_session_id"))
+            except (TypeError, ValueError):
+                return _json_error(400, "invalid_chat_session", "Chat session id must be a number.")
+
+        company_id = int(request.auth["company_id"])
+        user_id = int(request.auth.get("user_id") or 0)
+        with get_conn() as conn:
+            company_row = fetch_one(
+                conn,
+                "SELECT id, created_at, subscription_tier, subscription_status, subscription_expires_at FROM company WHERE id = ?",
+                (company_id,),
+            )
+            company = dict(company_row) if company_row else None
+            if not company:
+                return _json_error(401, "invalid_company", "Invalid session. Please login again.")
+            if company["subscription_status"] == "expired":
+                return _json_error(402, "subscription_expired", "Your workspace subscription has expired. Please renew your subscription to continue chatting.")
+            agent_row = _resolve_custom_agent(conn, company_id, agent_code)
+            agent = dict(agent_row) if agent_row else None
+            if not agent:
+                return _json_error(404, "agent_not_found", "Custom agent was not found.")
+            tier = (company["subscription_tier"] or "free").lower()
+            packages = load_packages_config(conn)
+            package_info = packages.get(tier) or packages.get("free")
+            expiry_days = int(package_info.get("agent_expiry_days") or 30)
+        if is_agent_expired(agent.get("created_at"), company.get("subscription_expires_at"), expiry_days):
+            return _json_error(402, "agent_expired", "This agent's subscription has expired. Please contact your administrator to repay.")
+        try:
+            agent_config = json.loads(agent["configuration"] or "{}")
+        except Exception:
+            agent_config = {}
+        if not custom_agent_chat_service.voice_fast_path_available(agent_config):
+            return _json_error(409, "voice_stream_unavailable", "This agent uses tools; use the standard chat endpoint.")
+
+        with get_conn() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                quota_usage = _check_chat_quota(conn, company_id, user_id)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        if not quota_usage.get("allowed"):
+            user_quota = quota_usage.get("user_quota") if isinstance(quota_usage.get("user_quota"), dict) else {}
+            return jsonify(
+                {
+                    "error": user_quota.get("error") or "monthly_token_limit_reached",
+                    "message": user_quota.get("message") or "Your workspace has reached its monthly token limit. Please upgrade your package or wait until the next renewal period.",
+                }
+            ), 429
+
+        agent_id = int(agent["id"])
+        agent_name = agent["name"]
+        top_k = int(data.get("top_k") or 5)
+
+        def sse(payload: dict[str, Any]) -> str:
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        def persist(collector: TokenUsageCollector, answer: str, sources: list[Any], failed: bool) -> dict[str, Any]:
+            """Record token usage and save the exchange. Never raises: history must not break speech."""
+            result: dict[str, Any] = {"chat_session_id": chat_session_id}
+            q = quota_usage
+            try:
+                if collector.events:
+                    with get_conn() as conn:
+                        q = _record_chat_token_usage(conn, company_id, user_id, collector) or q
+                        conn.commit()
+                session_id = chat_session_id
+                if user_id and (answer or not failed):
+                    with get_conn() as conn:
+                        if session_id is not None:
+                            chat_session = _get_chat_session(
+                                conn, company_id=company_id, agent_id=agent_id, user_id=user_id, session_id=session_id
+                            )
+                            chat_session = dict(chat_session) if chat_session else None
+                        else:
+                            chat_session = dict(
+                                _create_chat_session(conn, company_id=company_id, agent_id=agent_id, user_id=user_id, title=None)
+                            )
+                            session_id = int(chat_session["id"])
+                        if chat_session:
+                            _save_chat_message(
+                                conn, company_id=company_id, agent_id=agent_id, user_id=user_id,
+                                chat_session_id=session_id, message_type="user", content=question,
+                            )
+                            if answer:
+                                _save_chat_message(
+                                    conn, company_id=company_id, agent_id=agent_id, user_id=user_id,
+                                    chat_session_id=session_id, message_type="bot", action_type="message", content=answer,
+                                    payload={"sources": sources, "quickReplies": [], "apiResults": [], "form": None},
+                                )
+                            now = utcnow_iso()
+                            title = chat_session.get("title")
+                            if title == "New chat":
+                                # No model call here: the first spoken turn must not wait for a title.
+                                title = _fallback_contextual_chat_title(question)
+                                conn.execute(
+                                    "UPDATE custom_agent_chat_sessions SET title = ?, updated_at = ? "
+                                    "WHERE id = ? AND company_id = ? AND agent_id = ? AND user_id = ?",
+                                    (title, now, session_id, company_id, agent_id, user_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE custom_agent_chat_sessions SET updated_at = ? "
+                                    "WHERE id = ? AND company_id = ? AND agent_id = ? AND user_id = ?",
+                                    (now, session_id, company_id, agent_id, user_id),
+                                )
+                            conn.commit()
+                            result["chat_session_id"] = session_id
+                            result["chat_session_title"] = title
+            except Exception as exc:
+                print(f"WARN Voice chat history was not saved: {type(exc).__name__}: {exc}", flush=True)
+            if q:
+                result["quota"] = {
+                    "tier": q.get("tier"),
+                    "monthly_token_limit": q.get("monthly_token_limit"),
+                    "tokens_used": q.get("tokens_used"),
+                    "tokens_remaining": q.get("tokens_remaining"),
+                }
+            return result
+
+        def generate():
+            collector = TokenUsageCollector()
+            answer = ""
+            sources: list[Any] = []
+            error: Exception | None = None
+            turn_started = time.perf_counter()
+            first_sentence_logged = False
+            try:
+                events = custom_agent_chat_service.stream_voice_answer(
+                    company_id=company_id,
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    agent_config=agent_config,
+                    question=question,
+                    history=history,
+                    language=language,
+                    top_k=top_k,
+                )
+                while True:
+                    # Usage is collected only while a step runs, never while the response is paused.
+                    with use_token_collector(collector):
+                        try:
+                            event = next(events)
+                        except StopIteration:
+                            break
+                    if event.get("event") == "done":
+                        answer = event.get("answer") or ""
+                        sources = event.get("sources") or []
+                        print(f"TIMING chat total: {time.perf_counter() - turn_started:.2f}s", flush=True)
+                        continue
+                    if not first_sentence_logged:
+                        first_sentence_logged = True
+                        print(f"TIMING chat first sentence: {time.perf_counter() - turn_started:.2f}s", flush=True)
+                    yield sse(event)
+            except GeneratorExit:
+                # The browser stopped listening (the person interrupted); keep what was said.
+                persist(collector, answer, sources, failed=True)
+                raise
+            except Exception as exc:
+                error = exc
+                print(f"ERROR Voice chat stream failed: {type(exc).__name__}: {exc}", flush=True)
+            info = persist(collector, answer, sources, failed=error is not None)
+            if error is not None:
+                yield sse({"event": "error", "error": "custom_agent_chat_failed", "message": str(error)})
+            else:
+                yield sse({"event": "done", "answer": answer, **info})
+
+        return Response(
+            generate(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @app.route("/api/auth/create-checkout-session", methods=["POST"])
     @require_auth(app)

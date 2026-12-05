@@ -71,6 +71,17 @@ def capture_token_usage() -> Iterator[TokenUsageCollector]:
         _active_collector.reset(reset_token)
 
 
+@contextmanager
+def use_token_collector(collector: TokenUsageCollector) -> Iterator[TokenUsageCollector]:
+    """Record usage into an existing collector. Used around each step of a streamed reply, so the
+    context variable is never left set while the response generator is paused."""
+    reset_token = _active_collector.set(collector)
+    try:
+        yield collector
+    finally:
+        _active_collector.reset(reset_token)
+
+
 def record_token_usage(*, response_id: Any, model: Any, usage: Any) -> None:
     collector = _active_collector.get()
     if collector is not None:

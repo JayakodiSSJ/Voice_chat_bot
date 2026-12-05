@@ -24,7 +24,7 @@ class TokenUsageCollectorTests(unittest.TestCase):
             "usage": {"prompt_tokens": 3, "total_tokens": 3},
         }
 
-        with patch("openai_service.requests.post", side_effect=[text_response, embedding_response]):
+        with patch("openai_service._SESSION.post", side_effect=[text_response, embedding_response]):
             with capture_token_usage() as collector:
                 answer = openai_service.call_text(
                     api_key="test-key",

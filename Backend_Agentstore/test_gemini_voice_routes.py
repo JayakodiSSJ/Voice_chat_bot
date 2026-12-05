@@ -111,7 +111,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
     def test_sinhala_tts_endpoint_returns_local_piper_wav_without_changing_contract(self):
         wav = make_wav()
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch(
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
@@ -136,7 +136,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         output = io.StringIO()
         wav = make_wav()
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch(
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
@@ -395,7 +395,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
 
     def test_local_piper_failure_returns_controlled_error(self):
         with (
-            patch.dict(os.environ, {"TTS_PROVIDER": "auto"}, clear=True),
+            patch.dict(os.environ, {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}, clear=True),
             patch(
                 "gemini_service.piper_english_tts.synthesize",
                 side_effect=RuntimeError("The local Piper English voice model is not installed."),

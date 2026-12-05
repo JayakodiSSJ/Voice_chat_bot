@@ -27,15 +27,39 @@ class RetrievalTranslationTests(unittest.TestCase):
         self.service.client.search.side_effect = lambda **kw: by_vector[kw["query_vector"]]
         with (
             patch("retrieval_service.openai_service.call_text", return_value="I want to know about fiber packages") as translate,
-            patch("retrieval_service.openai_service.create_embeddings", return_value=["si", "en"]) as embed,
+            patch(
+                "retrieval_service.openai_service.create_embeddings",
+                side_effect=lambda **kw: ["en"] if kw["inputs"][0].isascii() else ["si"],
+            ) as embed,
         ):
             points = self.service.search_points(
                 company_id=3, agent_id=3, question="මට ෆයිබර් පැකේජ ගැන දැනගන්න ඕනේ", top_k=5
             )
 
         translate.assert_called_once()
-        self.assertEqual(embed.call_args.kwargs["inputs"][1], "I want to know about fiber packages")
+        sent = [call.kwargs["inputs"] for call in embed.call_args_list]
+        self.assertIn(["I want to know about fiber packages"], sent)
         self.assertEqual([(p.id, p.score) for p in points], [("pkg", 0.78), ("menu", 0.62)])
+
+    def test_confident_original_match_does_not_wait_for_translation(self):
+        import threading
+
+        release = threading.Event()
+
+        def slow_translation(**kwargs):
+            release.wait(5)
+            return "fiber packages"
+
+        self.service.client.search.return_value = [point("pkg", 0.9, "Fiber package")]
+        with (
+            patch("retrieval_service.openai_service.call_text", side_effect=slow_translation),
+            patch("retrieval_service.openai_service.create_embeddings", return_value=["si"]),
+        ):
+            try:
+                points = self.service.search_points(company_id=3, agent_id=3, question="ෆයිබර් පැකේජ")
+            finally:
+                release.set()
+        self.assertEqual([p.id for p in points], ["pkg"])
 
     def test_english_question_is_not_translated(self):
         self.service.client.search.return_value = [point("pkg", 0.8, "Fiber")]

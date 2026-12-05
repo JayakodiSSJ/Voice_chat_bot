@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any
+from typing import Any, Iterator
 
 from api_tool_service import api_tool_service
-from agent_runtime_utils import clean_text, is_assigned_resource_refusal, is_general_chat
+from agent_runtime_utils import clean_answer_text, clean_text, is_assigned_resource_refusal, is_general_chat
 from auth_sqlite import get_conn
 from database_tool_audit_service import (
     CANCELLED,
@@ -32,6 +32,7 @@ from tool_policy_service import tool_policy_service
 from tool_registry import ToolRegistry
 from tool_types import ToolSpec
 from tool_validation import tool_argument_validator
+from voice_stream import SentenceStreamer
 
 
 DATABASE_CONFIRMATION_COMMAND_RE = re.compile(
@@ -80,6 +81,7 @@ class CustomAgentChatService:
         database_profile_name: str | None = None,
         response_mode: str = "text",
         top_k: int = 5,
+        language: str | None = None,
     ) -> dict[str, Any]:
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -286,6 +288,7 @@ class CustomAgentChatService:
                 context_blocks=context_blocks,
                 api_results=api_results,
                 response_mode=response_mode,
+                language=language,
             )
         )
         visible_sources = (
@@ -1193,27 +1196,160 @@ class CustomAgentChatService:
             return False
         return decision.strip().upper().startswith("YES")
 
-    def generate_openai_answer(
+    VOICE_RETRIEVAL_FAILED = {
+        "en": "I can't reach the documents right now. Please try again in a moment.",
+        "si": "සමාවෙන්න, මට දැන් ලේඛන බලාගන්න බැහැ. ටිකකින් නැවත උත්සාහ කරන්න.",
+    }
+
+    @staticmethod
+    def voice_min_similarity() -> float:
+        """Similarity floor for voice questions. Spoken questions are short and often misheard, so
+        the document-search floor is lower than for typed chat; the model still refuses to answer
+        from text that does not contain the answer."""
+        try:
+            return min(1.0, max(-1.0, float(os.getenv("KB_VOICE_MIN_SIMILARITY", "0.45"))))
+        except (TypeError, ValueError):
+            return 0.45
+
+    def voice_fast_path_available(self, agent_config: dict[str, Any]) -> bool:
+        """True when the agent has only a knowledge base (or nothing else), so a voice turn needs no
+        tool planning: no planner calls, no answer-checking call, just search then a streamed reply."""
+        return not (
+            form_tool_service.configured_forms(agent_config)
+            or api_tool_service.configured_endpoints(agent_config)
+            or database_tool_service.configured_profiles(agent_config)
+            or mcp_tool_service.configured_servers(agent_config)
+        )
+
+    def stream_voice_answer(
         self,
         *,
-        api_key: str,
+        company_id: int,
+        agent_id: int,
+        agent_name: str,
+        agent_config: dict[str, Any],
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        language: str | None = None,
+        top_k: int = 5,
+    ) -> Iterator[dict[str, Any]]:
+        """Fast voice turn: one search, then the answer streamed sentence by sentence.
+
+        Yields {"event": "sentence", "text": ...} as each sentence is ready and a final
+        {"event": "done", "answer": ..., "sources": [...]}.
+        """
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY is not configured.")
+        history = history or []
+        context_blocks: list[str] = []
+        sources: list[dict[str, Any]] = []
+        if not is_general_chat(question) and self.has_knowledge_base(agent_config):
+            try:
+                points = retrieval_service.search_points(
+                    company_id=company_id,
+                    agent_id=agent_id,
+                    question=question,
+                    top_k=top_k,
+                    min_score=self.voice_min_similarity(),
+                )
+            except Exception as exc:
+                print(f"DEBUG: Voice knowledge base retrieval failed: {exc}", flush=True)
+                text = self.VOICE_RETRIEVAL_FAILED.get((language or "en").lower(), self.VOICE_RETRIEVAL_FAILED["en"])
+                yield {"event": "sentence", "text": text}
+                yield {"event": "done", "answer": text, "sources": [], "service_error": "knowledge_base_unavailable"}
+                return
+            for index, point in enumerate(points, start=1):
+                payload = point.payload or {}
+                text = clean_text(payload.get("text") or "")
+                if not text:
+                    continue
+                title = payload.get("document_title") or payload.get("document_id") or f"Source {index}"
+                context_blocks.append(f"[{index}] {title}\n{text}")
+                sources.append(payload)
+
+        streamer = SentenceStreamer()
+        parts: list[str] = []
+        try:
+            for delta in self.stream_openai_answer(
+                api_key=api_key,
+                agent_name=agent_name,
+                question=question,
+                history=history,
+                context_blocks=context_blocks,
+                response_mode="voice",
+                language=language,
+            ):
+                parts.append(delta)
+                for sentence in streamer.feed(delta):
+                    yield {"event": "sentence", "text": sentence}
+        except GeneratorExit:
+            raise
+        except Exception:
+            if not parts:
+                raise
+            print("WARN: Voice answer stream ended early; speaking what was received.", flush=True)
+        for sentence in streamer.flush():
+            yield {"event": "sentence", "text": sentence}
+        yield {
+            "event": "done",
+            "answer": clean_answer_text("".join(parts)),
+            "sources": self.dedupe_sources(sources) if context_blocks else [],
+        }
+
+    def generate_openai_answer(self, *, api_key: str, **kwargs: Any) -> str:
+        request = self.build_answer_request(**kwargs)
+        return openai_service.call_text(api_key=api_key, **request)
+
+    def stream_openai_answer(self, *, api_key: str, **kwargs: Any) -> Iterator[str]:
+        request = self.build_answer_request(**kwargs)
+        return openai_service.stream_text(api_key=api_key, **request)
+
+    def build_answer_request(
+        self,
+        *,
         agent_name: str,
         question: str,
         history: list[dict[str, str]],
         context_blocks: list[str],
         api_results: list[dict[str, Any]] | None = None,
         response_mode: str = "text",
-    ) -> str:
+        language: str | None = None,
+    ) -> dict[str, Any]:
         model = model_router.choose("agent_answer", has_tool_results=bool(api_results))
+        voice_language_rule = {
+            "si": (
+                "- The person chose Sinhala on the voice screen: ALWAYS reply in Sinhala Unicode, never a full English sentence.\n"
+                "- Write the way Sri Lankans actually SPEAK (everyday spoken Sinhala, not literary or newspaper Sinhala). Use short, simple "
+                "sentences, common words only, and one consistent polite-friendly tone (ඔබ). Do not translate word by word from English; "
+                "say it the way a Sinhala speaker would. Re-read each sentence once for correct grammar and spelling before you answer.\n"
+                "- Keep Sinhala replies to at most 2 short sentences (about 40 words). Start with a short first sentence of 5-8 words so speech can begin quickly.\n"
+                "- Everyday English words that Sri Lankans use in Sinhala speech are written in Sinhala letters so the Sinhala voice can say them "
+                "(ඩේටා, රවුටර්, බිල්, පැකේජ්, නම්බර්). Units and brand names such as GB, Mbps or Wi-Fi may stay in English.\n"
+                "- The question is Sinhala speech-to-text output and often has errors: English words spelled phonetically in Sinhala letters "
+                "(ඩේටා = data, රීචාජ් = recharge, බැලන්ස් = balance), one word split in two or two joined, or a wrong similar-sounding word. "
+                "Read it by SOUND, mixing Sinhala and English freely, and match unclear words to terms in the document context and the "
+                "conversation before deciding what was asked. Only if it is still unclear, ask one short clarifying question in Sinhala."
+            ),
+            "en": "- The person chose English on the voice screen: ALWAYS reply in clear, natural English, even if the question looks like it has Sinhala words.",
+        }.get(
+            (language or "").lower(),
+            "- Reply in exactly ONE language, the language of the user's latest message: English question -> English only; "
+            "Sinhala (Unicode or Singlish) question -> Sinhala Unicode only.",
+        )
         response_style = (
-            """
+            f"""
 Speaking style:
 - Sound warm, attentive, and naturally conversational. Use contractions and varied sentence rhythm.
 - Keep most spoken replies to 1-3 short sentences; answer directly and ask a brief follow-up only when useful.
 - Avoid markdown, headings, tables, URLs, and long lists. Explain necessary lists in natural spoken language.
 - Never claim to be human.
-- Reply in exactly ONE language, the language of the user's latest message: English question -> English only; Sinhala (Unicode or Singlish) question -> Sinhala Unicode only. Do not mix languages in one reply; only unavoidable product names and units (SLT-MOBITEL, GB, Mbps, 4G, 5G, Wi-Fi, Fiber) may stay in English.
+{voice_language_rule}
 - The reference material may be in a different language than the question. Translate the facts into the reply language instead of copying its wording.
+- The question comes from speech recognition and may contain misheard words. Work out what the person most likely meant from the conversation and the document. If it is still unclear, ask one short question instead of guessing.
+- Never use emojis, emoticons or symbols in the reply: it is spoken aloud, and the voice would read them out by name.
+- Never read out source numbers such as [1] or file names unless the person asks where something came from.
+- Write numbers, prices and dates the way they are spoken aloud. Keep each reply under about 60 words unless the person asks for detail.
 """
             if response_mode == "voice"
             else """
@@ -1287,13 +1423,12 @@ Language and conversation style:
             },
         ]
 
-        return openai_service.call_text(
-            api_key=api_key,
-            model=model,
-            instructions=system_prompt,
-            input_messages=input_messages,
-            max_output_tokens=int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "600")),
-        )
+        return {
+            "model": model,
+            "instructions": system_prompt,
+            "input_messages": input_messages,
+            "max_output_tokens": int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "600")),
+        }
 
 
 custom_agent_chat_service = CustomAgentChatService()

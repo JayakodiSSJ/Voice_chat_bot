@@ -62,8 +62,45 @@ def is_assigned_resource_refusal(text: str) -> bool:
     )
 
 
+# Short Sinhala greetings and thanks (Sinhala letters are compared after removing punctuation).
+_SINHALA_SMALL_TALK = {
+    "ආයුබෝවන්",
+    "හෙලෝ",
+    "හලෝ",
+    "හායි",
+    "හේයි",
+    "ස්තූතියි",
+    "බොහොම ස්තූතියි",
+    "ගොඩක් ස්තූතියි",
+    "සුභ උදෑසනක්",
+    "සුභ සන්ධ්‍යාවක්",
+    "සුභ රාත්‍රියක්",
+    "කොහොමද",
+    "ඔයා කවුද",
+    "ඔයාට මොනවද කරන්න පුළුවන්",
+}
+
+
+def _has_non_latin_letters(text: str) -> bool:
+    return any(char.isalpha() and not char.isascii() for char in text)
+
+
 def is_general_chat(question: str) -> bool:
-    text = re.sub(r"[^a-z0-9\s]", "", (question or "").strip().lower())
+    """True for greetings and thanks, which need no document search.
+
+    A question written in Sinhala or Tamil letters is NOT small talk just because it has no
+    English letters; it used to be, so Sinhala questions never searched the knowledge base.
+    """
+    raw = (question or "").strip().lower()
+    if _has_non_latin_letters(raw):
+        # Remove punctuation only: \w would also strip Sinhala vowel signs (combining marks).
+        compact = re.sub(r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~…෴।]", "", raw)
+        compact = re.sub(r"\s+", " ", compact).strip()
+        if compact in _SINHALA_SMALL_TALK:
+            return True
+        # Mixed text such as "Hi, මට package එක ගැන කියන්න" is a real question.
+        return False
+    text = re.sub(r"[^a-z0-9\s]", "", raw)
     text = re.sub(r"\s+", " ", text)
     if not text:
         return True

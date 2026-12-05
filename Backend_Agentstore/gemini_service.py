@@ -13,6 +13,8 @@ import requests
 from dotenv import load_dotenv
 
 from azure_speech_tts_service import azure_speech_tts
+from http_sinhala_tts_service import http_sinhala_tts
+from voice_stream import strip_emoji
 from coqui_sinhala_tts_service import coqui_sinhala_tts
 from piper_tts_service import piper_english_tts, piper_sinhala_tts
 
@@ -206,7 +208,7 @@ def select_tts_provider(text: str) -> str:
         engine = sinhala_tts_engine()
         if engine == "azure":
             return "azure"
-        if engine in {"coqui", "piper"}:
+        if engine in {"coqui", "piper", "http"}:
             return "piper"
         return "gemini"
     # English, or text with no letters at all (numbers, prices, times), uses the English voice.
@@ -225,13 +227,18 @@ def sinhala_tts_engine() -> str:
     recognizable in testing).
     """
     engine = os.getenv("SINHALA_TTS_ENGINE", "").strip().lower()
+    if engine == "http" and not http_sinhala_tts.is_configured():
+        print("WARN SINHALA_TTS_ENGINE=http but SINHALA_TTS_URL is not set; using Piper.", flush=True)
+        return "piper"
+    if not engine and http_sinhala_tts.is_configured():
+        return "http"  # a configured local male voice server wins unless an engine is chosen
     if engine == "azure" and not azure_speech_tts.is_configured():
         print("WARN SINHALA_TTS_ENGINE=azure but AZURE_SPEECH_KEY/REGION are not set; using Piper.", flush=True)
         return "piper"
     if engine == "coqui" and not coqui_sinhala_tts.is_installed():
         print("WARN SINHALA_TTS_ENGINE=coqui but the model is not installed; using Piper.", flush=True)
         return "piper"
-    if engine in {"azure", "coqui", "piper", "gemini"}:
+    if engine in {"azure", "coqui", "piper", "gemini", "http"}:
         return engine
     return "azure" if azure_speech_tts.is_configured() else "piper"
 
@@ -243,6 +250,8 @@ def sinhala_tts_voice():
         return azure_speech_tts
     if engine == "coqui":
         return coqui_sinhala_tts
+    if engine == "http":
+        return http_sinhala_tts
     if engine == "piper":
         return piper_sinhala_tts
     return None
@@ -535,7 +544,7 @@ class GeminiService:
         text: str,
         voice: str | None = None,
     ) -> tuple[bytes, str]:
-        spoken_text = (text or "").strip()
+        spoken_text = strip_emoji(text or "").strip()
         if not spoken_text:
             raise ValueError("Text is required for speech synthesis.")
         if not any(char.isalnum() for char in spoken_text):

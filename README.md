@@ -189,6 +189,8 @@ Common backend environment variables include:
 | `STT_PROVIDER` | Speech-to-text engine: local `whisper` or `gemini` | `whisper` |
 | `WHISPER_MODEL_PATH` | Local faster-whisper (CTranslate2) model directory | `/app/models/whisper` |
 | `WHISPER_COMPUTE_TYPE` | faster-whisper CPU precision | `int8` |
+| `WHISPER_LID_MODEL_PATH` | Stock Whisper model that decides whether Auto-mode speech is English (the Sinhala model mistakes English for Sinhala) | `/app/models/whisper-lid` |
+| `WHISPER_ENGLISH_THRESHOLD` | English probability (from that model) at or above which Auto mode transcribes as English | `0.3` |
 | `WHISPER_AUTO_LANGUAGES` | Languages the voice screen's Auto mode may detect (comma-separated Whisper codes) | `si,en` |
 | `KB_TRANSLATE_QUERIES` | Also search the knowledge base with an English translation of Sinhala/Tamil questions (one extra small OpenAI call). Sinhala questions scored ~0.17 against English chunks, ~0.40 once translated | `true` |
 | `KB_QUERY_TRANSLATION_MODEL` | Model used for that translation | `gpt-4o-mini` |
@@ -223,7 +225,10 @@ the male Piper `en_US-john-medium` voice (public domain data). The stock multili
 small model could not recognize Sinhala and guessed Hindi, Urdu or Portuguese, so the
 agent replied in those languages. The fine-tune still transcribes English. When the
 voice screen is on Auto, only the languages in `WHISPER_AUTO_LANGUAGES` (default
-`si,en`) can be detected. To use another Hugging Face Whisper checkpoint, rebuild with
+`si,en`) can be detected. The fine-tune itself labels accented or slightly noisy
+English as Sinhala, so a stock Whisper base model (`Systran/faster-whisper-base`, MIT)
+first checks whether the speech is English; otherwise the fine-tune picks among the
+other allowed languages. To use another Hugging Face Whisper checkpoint, rebuild with
 `--build-arg WHISPER_HF_MODEL=<repo> --build-arg WHISPER_HF_REVISION=<commit>`. Set
 `STT_PROVIDER=gemini` to return to the Gemini transcription route described below.
 

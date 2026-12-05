@@ -1,19 +1,25 @@
-# Stage 1: convert the speech-to-text model to the CTranslate2 format faster-whisper loads.
+# Stage 1: download the speech-to-text models in the CTranslate2 format faster-whisper loads.
 FROM python:3.11-slim-bookworm AS whisper-model
 # Sinhala fine-tune of openai/whisper-small (Apache-2.0). It still transcribes English; the stock
 # multilingual small model turned Sinhala speech into Hindi, Urdu or Portuguese. Any Hugging Face
-# Whisper checkpoint works, e.g. --build-arg WHISPER_HF_MODEL=openai/whisper-small
-# --build-arg WHISPER_HF_REVISION=973afd24965f72e36ca33b3055d56a652f456b4d
-ARG WHISPER_HF_MODEL=janiduchamika/whisper-small-sinhala-general-185k
-ARG WHISPER_HF_REVISION=36a35f4d07f26abaa2e7d223c99055260b91a421
-# ctranslate2 matches the runtime version faster-whisper installs, so the model format loads.
+# CTranslate2 Whisper repo works, e.g. --build-arg WHISPER_HF_MODEL=Systran/faster-whisper-small
+ARG WHISPER_HF_MODEL=janiduchamika/faster-whisper-small-sinhala-ct2-float16
+ARG WHISPER_HF_REVISION=9b9e64f9aee9bd22af26ba93ba7dc93f39b3cc4e
+# This repo is already in the CTranslate2 format faster-whisper loads (same model as the mental-health
+# bot), so nothing needs converting.
 # Long timeouts and retries keep large downloads from failing on slow connections.
 ENV PIP_DEFAULT_TIMEOUT=300 PIP_RETRIES=10
-RUN pip install --no-cache-dir torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir "transformers>=4.43,<5" ctranslate2==4.9.1 huggingface_hub
-RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${WHISPER_HF_MODEL}', revision='${WHISPER_HF_REVISION}', local_dir='/whisper-src', allow_patterns=['*.json','*.txt','model.safetensors'], ignore_patterns=['last-checkpoint/*','runs/*'])" \
-    && ct2-transformers-converter --model /whisper-src --output_dir /whisper --quantization float16 \
-       --copy_files tokenizer.json preprocessor_config.json
+RUN pip install --no-cache-dir huggingface_hub
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${WHISPER_HF_MODEL}', revision='${WHISPER_HF_REVISION}', local_dir='/whisper', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.json','vocabulary.txt','preprocessor_config.json'])" && rm -rf /whisper/.cache
+# Stock multilingual Whisper base (MIT, already CTranslate2), used only to tell English apart: the
+# Sinhala fine-tune labels accented or noisy English as Sinhala when the voice screen is on Auto.
+ARG WHISPER_LID_HF_MODEL=Systran/faster-whisper-base
+ARG WHISPER_LID_HF_REVISION=ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${WHISPER_LID_HF_MODEL}', revision='${WHISPER_LID_HF_REVISION}', local_dir='/whisper-lid', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.txt'])"     && rm -rf /whisper-lid/.cache
+# Stock English-only Whisper small (MIT, already CTranslate2) for English speech: more accurate and faster on
+# English than the Sinhala fine-tune. Pin a revision here once you have chosen one.
+ARG WHISPER_EN_HF_MODEL=Systran/faster-whisper-small.en
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${WHISPER_EN_HF_MODEL}', local_dir='/whisper-en', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.txt'])" && rm -rf /whisper-en/.cache
 
 FROM python:3.11-slim-bookworm
 
@@ -23,8 +29,8 @@ FROM python:3.11-slim-bookworm
 ARG PIPER_SINHALA_MODEL_REPO=intellisr/sinhala-tts-piper-v1
 ARG PIPER_SINHALA_MODEL_REVISION=aecd28735028f6653084c41a696d233d81d8e300
 ARG PIPER_ENGLISH_VOICE_REVISION=v1.0.0
-# Male US English voice (public domain LibriVox data). Any rhasspy/piper-voices path works here.
-ARG PIPER_ENGLISH_VOICE_PATH=en/en_US/john/medium/en_US-john-medium
+# Male US English voice (ryan, the same voice as the mental-health bot). Any rhasspy/piper-voices path works here.
+ARG PIPER_ENGLISH_VOICE_PATH=en/en_US/ryan/medium/en_US-ryan-medium
 # Optional male Sinhala voice (Coqui VITS, speaker "mettananda", Apache-2.0). Off by default: in testing
 # its speech was not recognizable. Build with --build-arg INSTALL_COQUI_SINHALA=true to try it
 # (adds CPU PyTorch and ~320 MB of weights) and set SINHALA_TTS_ENGINE=coqui.
@@ -62,6 +68,8 @@ RUN if [ "$INSTALL_COQUI_SINHALA" = "true" ]; then \
 
 # Local Whisper speech-to-text model (converted in the whisper-model stage), so transcription does not use Gemini.
 COPY --from=whisper-model /whisper /app/models/whisper
+COPY --from=whisper-model /whisper-lid /app/models/whisper-lid
+COPY --from=whisper-model /whisper-en /app/models/whisper-en
 
 # Headless Chromium (plus its system libraries) lets the crawler read websites that build
 # their content with JavaScript. Only the small headless shell is installed.

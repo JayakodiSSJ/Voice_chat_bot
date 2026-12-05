@@ -90,12 +90,72 @@ def _extract_html_links_and_title(raw: bytes) -> tuple[list[str], str]:
     return parser.links, parser.title()
 
 
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def _paragraph_texts(root: ET.Element, paragraph_tag: str, text_tag: str, space_tags: tuple[str, ...]) -> list[str]:
+    """Text of each paragraph, joining its runs with no space.
+
+    Word and PowerPoint split one word into several runs (formatting, spell-check language), and
+    Sinhala words are split often. Joining runs with a space would turn "මහන්සි" into "මහ න්සි" and
+    make the document impossible to search.
+    """
+    def paragraph_text(paragraph: ET.Element) -> str:
+        pieces: list[str] = []
+
+        def walk(element: ET.Element) -> None:
+            for child in element:
+                if child.tag == paragraph_tag:
+                    continue  # a paragraph nested in a text box is read on its own
+                if child.tag == text_tag:
+                    pieces.append(child.text or "")
+                elif child.tag in space_tags:
+                    pieces.append(" ")
+                else:
+                    walk(child)
+
+        walk(paragraph)
+        return "".join(pieces).strip()
+
+    return [text for text in (paragraph_text(p) for p in root.iter(paragraph_tag)) if text]
+
+
 def _extract_docx_text(raw: bytes) -> str:
     parts: list[str] = []
     with zipfile.ZipFile(io.BytesIO(raw)) as docx:
-        for name in docx.namelist():
-            if name.startswith("word/") and name.endswith(".xml"):
-                parts.append(_extract_html_text(docx.read(name)))
+        names = docx.namelist()
+        ordered = (
+            [n for n in names if n == "word/document.xml"]
+            + sorted(n for n in names if re.fullmatch(r"word/(header|footer)\d*\.xml", n))
+            + [n for n in names if n in {"word/footnotes.xml", "word/endnotes.xml"}]
+        )
+        for name in ordered:
+            root = ET.fromstring(docx.read(name))
+            parts.extend(
+                _paragraph_texts(
+                    root, _W_NS + "p", _W_NS + "t", (_W_NS + "tab", _W_NS + "br", _W_NS + "cr", _W_NS + "noBreakHyphen")
+                )
+            )
+    return clean_text(" ".join(parts))
+
+
+def _extract_pptx_text(raw: bytes) -> str:
+    """Slide text and speaker notes of a PowerPoint file, in slide order."""
+    def number(name: str) -> int:
+        match = re.search(r"(\d+)\.xml$", name)
+        return int(match.group(1)) if match else 0
+
+    parts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as pptx:
+        names = pptx.namelist()
+        slides = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=number)
+        for slide in slides:
+            texts = _paragraph_texts(ET.fromstring(pptx.read(slide)), _A_NS + "p", _A_NS + "t", (_A_NS + "br",))
+            notes_name = f"ppt/notesSlides/notesSlide{number(slide)}.xml"
+            if notes_name in names:
+                texts += _paragraph_texts(ET.fromstring(pptx.read(notes_name)), _A_NS + "p", _A_NS + "t", (_A_NS + "br",))
+            parts.append(" ".join(texts))
     return clean_text(" ".join(parts))
 
 
@@ -1133,6 +1193,8 @@ class IngestionService:
         content_type = content_type.lower()
         if lower.endswith(".docx") or "wordprocessingml.document" in content_type:
             return _extract_docx_text(raw)
+        if lower.endswith(".pptx") or "presentationml.presentation" in content_type:
+            return _extract_pptx_text(raw)
         if lower.endswith(".pdf") or "application/pdf" in content_type:
             return _extract_pdf_text(raw)
         if lower.endswith((".xlsx", ".xlsm")) or "spreadsheetml.sheet" in content_type or "macroenabled.12" in content_type:
