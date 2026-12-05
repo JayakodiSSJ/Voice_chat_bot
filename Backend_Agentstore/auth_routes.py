@@ -3056,6 +3056,16 @@ def register_auth_routes(app, mail) -> None:
                         folder_ref=value,
                         access_token=token,
                     )
+                elif source == "upload":
+                    upload = options or {}
+                    result = ingestion_service.ingest_uploaded_file(
+                        company_id=company_id,
+                        agent_id=agent_id,
+                        source_id=source_id,
+                        filename=upload.get("filename") or value,
+                        raw=upload.get("raw") or b"",
+                        content_type=upload.get("content_type") or "",
+                    )
                 else:
                     raise ValueError(f"Unsupported knowledge base source type: {source}")
 
@@ -3209,10 +3219,12 @@ def register_auth_routes(app, mail) -> None:
             or kb_config.get("sharepoint_site_url")
             or kb_config.get("sharepointSiteUrl")
         )
+        uploaded_files = _list_from_value(kb_config.get("uploaded_files") or kb_config.get("uploadedFiles"))
         return {
             *{("website", url) for url in web_urls},
             *{("onedrive", folder) for folder in onedrive_folders},
             *{("sharepoint", folder) for folder in sharepoint_folders},
+            *{("upload", name) for name in uploaded_files},
         }
 
     def _reconcile_removed_kb_sources(company_id: int, agent_id: int, kb_config: dict[str, Any] | None):
@@ -3229,9 +3241,16 @@ def register_auth_routes(app, mail) -> None:
                 (company_id, agent_id),
             ).fetchall()
 
+        # Uploaded documents are only removed when the saved list of uploaded files is sent and no
+        # longer names them; a save that does not mention uploads must never delete them.
+        uploads_listed = isinstance(kb_config, dict) and isinstance(
+            kb_config.get("uploaded_files", kb_config.get("uploadedFiles")), list
+        )
         for row in rows:
             key = (row["source_type"], row["source_value"])
             if key in desired:
+                continue
+            if row["source_type"] == "upload" and not uploads_listed:
                 continue
             try:
                 ingestion_service.delete_source_points(
@@ -3333,6 +3352,59 @@ def register_auth_routes(app, mail) -> None:
 
         job = _start_kb_ingestion(company_id, int(agent["id"]), "website", url, options=crawl_options)
         return jsonify({"status": "already_running" if job["already_running"] else "started", "job_id": job["job_id"], "source_id": job["source_id"], "collection": job["collection"]})
+
+    UPLOAD_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".txt", ".md", ".csv", ".json", ".html", ".htm"}
+    UPLOAD_MAX_FILE_BYTES = int(os.getenv("KB_UPLOAD_MAX_FILE_MB", "25") or 25) * 1024 * 1024
+    UPLOAD_MAX_FILES = int(os.getenv("KB_UPLOAD_MAX_FILES", "15") or 15)
+
+    @app.route("/api/auth/ingest-files", methods=["POST"])
+    @require_auth(app)
+    def ingest_files():
+        """Index documents uploaded from the dashboard (multipart: agent_id + one or more `files`)."""
+        if request.auth["role"] != "admin":
+            return _json_error(403, "forbidden", "Only admins can upload documents.")
+
+        agent_identifier = request.form.get("agent_id") or request.form.get("agent_code") or request.form.get("agent_name")
+        company_id = int(request.auth["company_id"])
+        uploads = [item for item in request.files.getlist("files") if item and item.filename]
+        if not agent_identifier or not uploads:
+            return _json_error(400, "invalid_request", "Choose an agent and at least one document to upload.")
+        if len(uploads) > UPLOAD_MAX_FILES:
+            return _json_error(400, "too_many_files", f"Upload at most {UPLOAD_MAX_FILES} documents at a time.")
+
+        with get_conn() as conn:
+            agent = _resolve_custom_agent(conn, company_id, agent_identifier)
+        if not agent:
+            return _json_error(404, "agent_not_found", "Custom agent not found for this company.")
+
+        accepted = []
+        for item in uploads:
+            name = os.path.basename(str(item.filename).replace("\\", "/")).strip()
+            extension = os.path.splitext(name)[1].lower()
+            if not name or extension not in UPLOAD_EXTENSIONS:
+                return _json_error(
+                    415,
+                    "unsupported_file_type",
+                    f"{name or 'File'}: upload PDF, Word, PowerPoint, Excel, text, Markdown, CSV, JSON or HTML files.",
+                )
+            raw = item.stream.read(UPLOAD_MAX_FILE_BYTES + 1)
+            if len(raw) > UPLOAD_MAX_FILE_BYTES:
+                return _json_error(413, "file_too_large", f"{name} is larger than {UPLOAD_MAX_FILE_BYTES // (1024 * 1024)} MB.")
+            if not raw:
+                return _json_error(400, "empty_file", f"{name} is empty.")
+            accepted.append((name, raw, item.mimetype or ""))
+
+        jobs = []
+        for name, raw, content_type in accepted:
+            job = _start_kb_ingestion(
+                company_id,
+                int(agent["id"]),
+                "upload",
+                name,
+                options={"filename": name, "raw": raw, "content_type": content_type},
+            )
+            jobs.append({"file": name, "job_id": job["job_id"], "source_id": job["source_id"], "already_running": job["already_running"]})
+        return jsonify({"status": "started", "files": jobs})
 
     @app.route("/api/auth/ingest-onedrive", methods=["POST"])
     @require_auth(app)

@@ -544,9 +544,9 @@ class GeminiService:
         text: str,
         voice: str | None = None,
     ) -> tuple[bytes, str]:
-        spoken_text = strip_emoji(text or "").strip()
-        if not spoken_text:
+        if not (text or "").strip():
             raise ValueError("Text is required for speech synthesis.")
+        spoken_text = strip_emoji(text).strip()
         if not any(char.isalnum() for char in spoken_text):
             # Emoji- or punctuation-only chunks ("…", "😊") have nothing to say; Piper produced
             # no audio and the 502 stopped the rest of the spoken reply.

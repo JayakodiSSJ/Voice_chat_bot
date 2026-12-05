@@ -382,7 +382,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 company_id INTEGER NOT NULL,
                 agent_id INTEGER NOT NULL,
-                source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint')),
+                source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint','upload')),
                 source_value TEXT NOT NULL,
                 display_name TEXT,
                 qdrant_collection TEXT NOT NULL,
@@ -1355,7 +1355,7 @@ def init_db() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     company_id INTEGER NOT NULL,
                     agent_id INTEGER NOT NULL,
-                    source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint')),
+                    source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint','upload')),
                     source_value TEXT NOT NULL,
                     display_name TEXT,
                     qdrant_collection TEXT NOT NULL,
@@ -1452,7 +1452,7 @@ def init_db() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     company_id INTEGER NOT NULL,
                     agent_id INTEGER NOT NULL,
-                    source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint')),
+                    source_type TEXT NOT NULL CHECK (source_type IN ('website','onedrive','sharepoint','upload')),
                     source_value TEXT NOT NULL,
                     display_name TEXT,
                     qdrant_collection TEXT NOT NULL,
@@ -1499,6 +1499,33 @@ def init_db() -> None:
             )
             conn.commit()
             conn.execute("PRAGMA foreign_keys = ON;")
+
+        # Uploaded documents are a fourth knowledge-base source type. The table was created with a CHECK
+        # that only allowed website/onedrive/sharepoint, so widen it (idempotent, Postgres).
+        try:
+            checks = conn.execute(
+                """
+                SELECT conname, pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'kb_sources'::regclass AND contype = 'c'
+                """
+            ).fetchall()
+            source_checks = [(row[0], row[1]) for row in checks if "source_type" in (row[1] or "")]
+            if not any("upload" in definition for _, definition in source_checks):
+                print("DEBUG: Migrating kb_sources table (upload source type)...")
+                for name, _definition in source_checks:
+                    conn.execute(f'ALTER TABLE kb_sources DROP CONSTRAINT "{name}"')
+                conn.execute(
+                    "ALTER TABLE kb_sources ADD CONSTRAINT kb_sources_source_type_check "
+                    "CHECK (source_type IN ('website','onedrive','sharepoint','upload'))"
+                )
+                conn.commit()
+        except Exception as exc:
+            print(f"WARN kb_sources upload source type migration failed: {type(exc).__name__}: {exc}", flush=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
         chat_message_cols = {
             row["name"]

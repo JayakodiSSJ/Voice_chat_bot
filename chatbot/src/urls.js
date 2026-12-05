@@ -57,6 +57,7 @@ export const URL = {
     TOOLS: `${BASE_URL}/auth/tools`,
     AGENT_RESOURCES: `${BASE_URL}/auth/agent-resources`,
     INGEST_URL: `${BASE_URL}/auth/ingest-url`,
+    INGEST_FILES: `${BASE_URL}/auth/ingest-files`,
     INGEST_ONEDRIVE: `${BASE_URL}/auth/ingest-onedrive`,
     INGEST_SHAREPOINT: `${BASE_URL}/auth/ingest-sharepoint`,
     INGESTION_STATUS: `${BASE_URL}/auth/ingestion-status`,

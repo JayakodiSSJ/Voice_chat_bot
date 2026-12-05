@@ -32,6 +32,7 @@ from tool_policy_service import tool_policy_service
 from tool_registry import ToolRegistry
 from tool_types import ToolSpec
 from tool_validation import tool_argument_validator
+import gemini_chat_service
 from voice_stream import SentenceStreamer
 
 
@@ -1205,11 +1206,17 @@ class CustomAgentChatService:
     def voice_min_similarity() -> float:
         """Similarity floor for voice questions. Spoken questions are short and often misheard, so
         the document-search floor is lower than for typed chat; the model still refuses to answer
-        from text that does not contain the answer."""
+        from text that does not contain the answer.
+
+        With text-embedding-3-small a short spoken question scores only ~0.25-0.40 against the
+        long chunk that answers it, so a 0.45 floor dropped every chunk and the agent answered as
+        if it had no knowledge base. The floor is also capped at the typed-chat floor, so a
+        misconfigured voice value can never be stricter than typed chat."""
         try:
-            return min(1.0, max(-1.0, float(os.getenv("KB_VOICE_MIN_SIMILARITY", "0.45"))))
+            voice_floor = float(os.getenv("KB_VOICE_MIN_SIMILARITY", "0.20"))
         except (TypeError, ValueError):
-            return 0.45
+            voice_floor = 0.20
+        return min(1.0, max(-1.0, min(voice_floor, retrieval_service.min_similarity_score)))
 
     def voice_fast_path_available(self, agent_config: dict[str, Any]) -> bool:
         """True when the agent has only a knowledge base (or nothing else), so a voice turn needs no
@@ -1244,7 +1251,12 @@ class CustomAgentChatService:
         history = history or []
         context_blocks: list[str] = []
         sources: list[dict[str, Any]] = []
-        if not is_general_chat(question) and self.has_knowledge_base(agent_config):
+        small_talk = is_general_chat(question)
+        has_kb = self.has_knowledge_base(agent_config)
+        search_details: dict[str, Any] = {}
+        if small_talk or not has_kb:
+            print(f"INFO voice: knowledge base not searched (small_talk={small_talk}, agent_has_kb={has_kb})", flush=True)
+        if not small_talk and has_kb:
             try:
                 points = retrieval_service.search_points(
                     company_id=company_id,
@@ -1252,6 +1264,7 @@ class CustomAgentChatService:
                     question=question,
                     top_k=top_k,
                     min_score=self.voice_min_similarity(),
+                    details=search_details,
                 )
             except Exception as exc:
                 print(f"DEBUG: Voice knowledge base retrieval failed: {exc}", flush=True)
@@ -1279,6 +1292,7 @@ class CustomAgentChatService:
                 context_blocks=context_blocks,
                 response_mode="voice",
                 language=language,
+                question_hint=search_details.get("english_query"),
             ):
                 parts.append(delta)
                 for sentence in streamer.feed(delta):
@@ -1303,7 +1317,30 @@ class CustomAgentChatService:
 
     def stream_openai_answer(self, *, api_key: str, **kwargs: Any) -> Iterator[str]:
         request = self.build_answer_request(**kwargs)
+        if kwargs.get("response_mode") == "voice" and gemini_chat_service.voice_provider() == "gemini":
+            return self._stream_gemini_then_openai(api_key, request)
         return openai_service.stream_text(api_key=api_key, **request)
+
+    @staticmethod
+    def _stream_gemini_then_openai(api_key: str, request: dict[str, Any]) -> Iterator[str]:
+        """Gemini writes the voice answer; if it fails before saying anything, OpenAI answers instead."""
+        produced = False
+        try:
+            for delta in gemini_chat_service.stream_text(
+                instructions=request["instructions"],
+                input_messages=request["input_messages"],
+                max_output_tokens=request["max_output_tokens"],
+            ):
+                produced = True
+                yield delta
+            return
+        except GeneratorExit:
+            raise
+        except Exception as exc:
+            if produced:
+                raise
+            print(f"WARN: Gemini answer failed ({type(exc).__name__}: {exc}); using OpenAI.", flush=True)
+        yield from openai_service.stream_text(api_key=api_key, **request)
 
     def build_answer_request(
         self,
@@ -1315,17 +1352,34 @@ class CustomAgentChatService:
         api_results: list[dict[str, Any]] | None = None,
         response_mode: str = "text",
         language: str | None = None,
+        question_hint: str | None = None,
     ) -> dict[str, Any]:
-        model = model_router.choose("agent_answer", has_tool_results=bool(api_results))
+        if response_mode == "voice" and (language or "").lower() == "si" and not api_results:
+            model = model_router.choose("sinhala_voice_answer")
+        else:
+            model = model_router.choose("agent_answer", has_tool_results=bool(api_results))
         voice_language_rule = {
             "si": (
-                "- The person chose Sinhala on the voice screen: ALWAYS reply in Sinhala Unicode, never a full English sentence.\n"
-                "- Write the way Sri Lankans actually SPEAK (everyday spoken Sinhala, not literary or newspaper Sinhala). Use short, simple "
-                "sentences, common words only, and one consistent polite-friendly tone (ඔබ). Do not translate word by word from English; "
-                "say it the way a Sinhala speaker would. Re-read each sentence once for correct grammar and spelling before you answer.\n"
+                "- The person chose Sinhala on the voice screen: reply in Sinhala, never a full English sentence.\n"
+                "- Talk the way Sri Lankans really talk: everyday spoken Sinhala MIXED with English words (Sinhala-English code-mixing), "
+                "never literary, formal or newspaper Sinhala. Every sentence keeps Sinhala grammar and everyday Sinhala words "
+                "(තියෙනවා, කරනවා, පුළුවන්, ඕනෙ, ගොඩක්, හරි), but uses English for the words Sri Lankans normally say in English: "
+                "technical, professional, business and product terms from the document, and common borrowed words. Do not replace them "
+                "with formal Sinhala words that people would not say aloud in conversation.\n"
+                "- Write those English words in English letters and join them with Sinhala endings the spoken way ('<term> එක', "
+                "'<term> එකේ', '<term> එකක්', '<term> තුනක්', '<term> කරන්න').\n"
+                "- Names of people, organisations, places, products, courses, documents and titles stay exactly as the document writes "
+                "them; never translate or transliterate them.\n"
+                "- Example of the style. Not this: 'මෙම ලේඛනයේ ප්‍රධාන කරුණු තුනක් සඳහන් වේ.' Say this: 'මේ document එකේ ප්‍රධාන points "
+                "තුනක් තියෙනවා.' Not this: 'ඔබගේ ගිණුම් ශේෂය පරීක්ෂා කිරීමට අන්තර්ජාලයට පිවිසෙන්න.' Say this: 'ඔයාගේ account "
+                "balance එක online check කරන්න පුළුවන්.'\n"
+                "- Use short, simple sentences and a warm, polite-friendly tone. Do not translate word by word from English. Re-read each "
+                "sentence once for correct Sinhala grammar and spelling before you answer.\n"
                 "- Keep Sinhala replies to at most 2 short sentences (about 40 words). Start with a short first sentence of 5-8 words so speech can begin quickly.\n"
-                "- Everyday English words that Sri Lankans use in Sinhala speech are written in Sinhala letters so the Sinhala voice can say them "
-                "(ඩේටා, රවුටර්, බිල්, පැකේජ්, නම්බර්). Units and brand names such as GB, Mbps or Wi-Fi may stay in English.\n"
+                "- Never use lists, numbering, bold or other markdown: the reply is spoken. When there are many items, name the 2-3 most "
+                "relevant in one sentence and offer to tell more (for example 'තව විස්තර ඕනෙද?').\n"
+                "- Use only Sinhala and English letters; never Tamil, Hindi, Bengali or any other script.\n"
+                "- Refer to people neutrally (එයා, ඒ අය) unless the document states their gender; never guess it.\n"
                 "- The question is Sinhala speech-to-text output and often has errors: English words spelled phonetically in Sinhala letters "
                 "(ඩේටා = data, රීචාජ් = recharge, බැලන්ස් = balance), one word split in two or two joined, or a wrong similar-sounding word. "
                 "Read it by SOUND, mixing Sinhala and English freely, and match unclear words to terms in the document context and the "
@@ -1345,7 +1399,7 @@ Speaking style:
 - Avoid markdown, headings, tables, URLs, and long lists. Explain necessary lists in natural spoken language.
 - Never claim to be human.
 {voice_language_rule}
-- The reference material may be in a different language than the question. Translate the facts into the reply language instead of copying its wording.
+- The reference material may be in a different language than the question. Translate the facts into the reply language instead of copying its wording. Keep names, numbers, prices, dates and product terms exactly as the document gives them; translate only the surrounding wording, and never add a fact the document does not state.
 - The question comes from speech recognition and may contain misheard words. Work out what the person most likely meant from the conversation and the document. If it is still unclear, ask one short question instead of guessing.
 - Never use emojis, emoticons or symbols in the reply: it is spoken aloud, and the voice would read them out by name.
 - Never read out source numbers such as [1] or file names unless the person asks where something came from.
@@ -1419,6 +1473,14 @@ Language and conversation style:
                     f"Document context:\n{context_text}\n\n"
                     f"Assigned API/MCP/database tool results:\n{api_text}\n\n"
                     f"User message:\n{question}"
+                    + (
+                        # Garbled Sinhala speech ("දිග් රිය" for "degree") left the model unsure what was
+                        # asked even with the right document; the search step's repaired reading helps.
+                        "\n\nMost likely meaning of the user message (repaired from speech recognition; use it "
+                        f"only to understand the question, and still reply in the required language):\n{question_hint}"
+                        if question_hint
+                        else ""
+                    )
                 ),
             },
         ]

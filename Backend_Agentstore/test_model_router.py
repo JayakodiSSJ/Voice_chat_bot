@@ -23,6 +23,16 @@ class ModelRouterTests(unittest.TestCase):
             self.assertEqual(router.small_model(), "gpt-4o-mini")
             self.assertEqual(router.default_model(), "gpt-4o-mini")
 
+    def test_sinhala_voice_answers_can_use_their_own_model(self):
+        with patch.dict(os.environ, {"OPENAI_SMALL_MODEL": "gpt-4o-mini"}, clear=True):
+            self.assertEqual(ModelRouter().choose("sinhala_voice_answer"), "gpt-4o-mini")
+        with patch.dict(
+            os.environ, {"OPENAI_SMALL_MODEL": "gpt-4o-mini", "OPENAI_SINHALA_VOICE_MODEL": "gpt-4o"}, clear=True
+        ):
+            router = ModelRouter()
+            self.assertEqual(router.choose("sinhala_voice_answer"), "gpt-4o")
+            self.assertEqual(router.choose("agent_answer"), "gpt-4o-mini")
+
 
 if __name__ == "__main__":
     unittest.main()

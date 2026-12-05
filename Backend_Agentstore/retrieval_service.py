@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import contextvars
 import os
+import re
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -24,6 +27,7 @@ class RetrievalService:
         self.vector_size = int(os.getenv("OPENAI_EMBEDDING_DIMENSIONS") or os.getenv("QDRANT_VECTOR_SIZE", "1536"))
         self.min_similarity_score = self._minimum_similarity_score()
         self.client = QdrantClient(url=self.qdrant_url, api_key=self.qdrant_api_key)
+        self._hint_cache: dict[tuple[str, int], tuple[float, dict[str, list[str]]]] = {}
 
     @staticmethod
     def _minimum_similarity_score() -> float:
@@ -61,8 +65,72 @@ class RetrievalService:
     def collection_name(self, company_id: int) -> str:
         return company_kb_collection_id(company_id)
 
-    @staticmethod
-    def english_search_query(question: str, api_key: str) -> str | None:
+    # Speech recognition writes the English words Sri Lankans mix into Sinhala phonetically, often in
+    # broken pieces that look like unrelated Sinhala words. A literal translation of those found nothing.
+    # Nothing here is specific to one knowledge base: the model reads odd words by sound and matches them
+    # against the agent's own document titles and most frequent English terms (document_hints).
+    TRANSLATION_INSTRUCTIONS = (
+        "You turn a spoken Sinhala/Tamil/Singlish question into a short English search query for a "
+        "knowledge base. The text comes from speech recognition and is often garbled.\n"
+        "- Sri Lankans mix many English words into Sinhala, and the recognizer writes them by sound in "
+        # No example words here: the model copied them into unrelated questions ("delivery").
+        "Sinhala letters. One English word is often split by spaces into pieces, and a piece can look like "
+        "a real Sinhala word with an unrelated meaning.\n"
+        "- How Sinhala letters spell English sounds: ප්‍ර / ප් ර = pr, ග්‍ර / ග් ර = gr, ජ = j, ක්ස් = x or "
+        "-cts/-cks, ඩ or ද = d, ට = t, ෆ = f, ඇ = a as in 'app', ඕ = o as in 'order', ්  (hal) = no vowel.\n"
+        "- If a literal Sinhala reading of a word makes no sense in the question, say the pieces aloud, join "
+        "them, and pick the English word they sound like. Strongly prefer words from the knowledge base terms "
+        "given below, or common words for that kind of document.\n"
+        "- Keep what is being asked: write the full question in English, not a summary or a list of keywords.\n"
+        "- Keep names, numbers and units unchanged. Output only the English question, nothing else."
+    )
+    _HINT_CACHE_SECONDS = 300
+    _HINT_STOPWORDS = frozenset(
+        "the and for with that this from your have will are was were been into about their they them then than "
+        "which what when where who how why can could would should may might must also more most such other some "
+        "only over under after before between using used use based through each both all any its our out not but "
+        "you yours his her has had did does doing done very here there these those just like get got now".split()
+    )
+
+    def document_hints(self, collection: str, agent_id: int, max_titles: int = 15, max_terms: int = 60) -> dict[str, list[str]]:
+        """Titles and most frequent English terms of an agent's documents (cached), as translation hints.
+
+        Built from whatever the agent has ingested, so it adapts to any uploaded document."""
+        key = (collection, agent_id)
+        cached = self._hint_cache.get(key)
+        if cached and time.monotonic() - cached[0] < self._HINT_CACHE_SECONDS:
+            return cached[1]
+        titles: list[str] = []
+        terms: Counter[str] = Counter()
+        try:
+            points, _next = self.client.scroll(
+                collection_name=collection,
+                scroll_filter=qdrant_models.Filter(
+                    must=[qdrant_models.FieldCondition(key="agent_id", match=qdrant_models.MatchValue(value=agent_id))]
+                ),
+                limit=256,
+                with_payload=["document_title", "text"],
+                with_vectors=False,
+            )
+            for point in points:
+                payload = getattr(point, "payload", None) or {}
+                title = str(payload.get("document_title") or "").strip()
+                if title and title not in titles and len(titles) < max_titles:
+                    titles.append(title)
+                for word in re.findall(r"[A-Za-z][A-Za-z+#&-]{2,}", str(payload.get("text") or "")):
+                    lowered = word.lower()
+                    if lowered not in self._HINT_STOPWORDS:
+                        terms[lowered] += 1
+        except Exception as exc:  # Only a hint; never block the search.
+            print(f"WARN KB document hints unavailable: {type(exc).__name__}: {exc}", flush=True)
+        hints = {"titles": titles, "terms": [word for word, _count in terms.most_common(max_terms)]}
+        self._hint_cache[key] = (time.monotonic(), hints)
+        return hints
+
+    @classmethod
+    def english_search_query(
+        cls, question: str, api_key: str, document_hints: dict[str, list[str]] | None = None
+    ) -> str | None:
         """English version of a Sinhala/Tamil question for searching English content.
 
         Matching a Sinhala question against English chunks scored lower than English to
@@ -73,18 +141,19 @@ class RetrievalService:
             return None
         if not any("඀" <= char <= "෿" or "஀" <= char <= "௿" for char in question):
             return None
+        hints = document_hints or {}
+        context = []
+        if hints.get("titles"):
+            context.append(f"Documents in the knowledge base: {', '.join(hints['titles'])}")
+        if hints.get("terms"):
+            context.append(f"Frequent knowledge base terms: {', '.join(hints['terms'])}")
+        message = "\n".join(context + ["", f"Question: {question}"]) if context else question
         try:
             translated = openai_service.call_text(
                 api_key=api_key,
                 model=os.getenv("KB_QUERY_TRANSLATION_MODEL", "").strip() or "gpt-4o-mini",
-                instructions=(
-                    "Translate the user's question into English so it can be used to search an English "
-                    "knowledge base of business and personal documents. The question may be "
-                    "Sinhala, Tamil, Singlish or mixed, and may come from speech recognition with small mistakes. "
-                    "Keep names, numbers and units unchanged. "
-                    "Output only the English question, nothing else."
-                ),
-                input_messages=[{"role": "user", "content": question}],
+                instructions=cls.TRANSLATION_INSTRUCTIONS,
+                input_messages=[{"role": "user", "content": message}],
                 max_output_tokens=120,
             )
         except Exception as exc:  # Translation only improves search; never block it.
@@ -104,7 +173,11 @@ class RetrievalService:
         question: str,
         top_k: int = 5,
         min_score: float | None = None,
+        details: dict[str, Any] | None = None,
     ):
+        """Search the agent's KB. When `details` is given, details["english_query"] is set to the
+        English rewrite of a Sinhala/Tamil question if one was used, so the answer step can see
+        what a garbled spoken question most likely meant."""
         collection = self.collection_name(company_id)
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -119,8 +192,10 @@ class RetrievalService:
             )
 
         def translated_vector():
-            english_query = self.english_search_query(question, api_key)
-            return embed([english_query])[0] if english_query else None
+            english_query = self.english_search_query(
+                question, api_key, self.document_hints(collection, agent_id)
+            )
+            return (english_query, embed([english_query])[0]) if english_query else None
 
         def score_of(point) -> float:
             score = getattr(point, "score", None)
@@ -158,11 +233,21 @@ class RetrievalService:
                     print(f"WARN KB translated search failed: {type(exc).__name__}: {exc}", flush=True)
                     extra = None
             if extra is not None:
-                collect(search(extra))
+                english_query, english_vector = extra
+                if details is not None:
+                    details["english_query"] = english_query
+                collect(search(english_vector))
         finally:
             pool.shutdown(wait=False)
         ranked = sorted(best_by_id.values(), key=score_of, reverse=True)
-        return self._filter_by_similarity(ranked[:top_k], min_score)
+        kept = self._filter_by_similarity(ranked[:top_k], min_score)
+        floor = self.min_similarity_score if min_score is None else min_score
+        print(
+            f"INFO KB search agent={agent_id}: {len(ranked)} candidate(s), "
+            f"top scores={[round(score_of(p), 3) for p in ranked[:5]]}, floor={floor}, kept={len(kept)}",
+            flush=True,
+        )
+        return kept
 
     def _search_vector(self, collection: str, query_vector, agent_id: int, top_k: int):
         query_filter = qdrant_models.Filter(

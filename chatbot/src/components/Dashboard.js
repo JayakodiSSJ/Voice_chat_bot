@@ -61,6 +61,8 @@ const hasKnowledgeBaseConfig = (configuration = {}) => {
     kb.folderId,
     kb.folder_ids,
     kb.folderIds,
+    kb.uploaded_files,
+    kb.uploadedFiles,
     kb.sharepoint_folder_id,
     kb.sharepointFolderId,
     kb.sharepoint_folder_ids,
@@ -71,6 +73,14 @@ const hasKnowledgeBaseConfig = (configuration = {}) => {
     return Boolean(String(value || "").trim());
   });
 };
+
+// Documents picked for an "Upload documents" knowledge base row. File objects cannot be saved as JSON,
+// so they live here, keyed by the row object, and only the file names go into the saved configuration.
+const kbUploadFiles = new WeakMap();
+const KB_UPLOAD_ACCEPT = ".pdf,.docx,.pptx,.xlsx,.xlsm,.txt,.md,.csv,.json,.html,.htm";
+const kbUploadNames = (kb) => (Array.isArray(kb.fileNames) && kb.fileNames.length
+  ? kb.fileNames
+  : String(kb.value || "").split(",").map(item => item.trim()).filter(Boolean));
 
 const DEFAULT_WEB_CRAWL_SETTINGS = {
   maxPages: 25,
@@ -864,7 +874,47 @@ const Dashboard = ({ userRole, user, company }) => {
     }
   };
 
+  const uploadKbFiles = async (agentId, files) => {
+    const form = new FormData();
+    form.append("agent_id", agentId);
+    Array.from(files).forEach(file => form.append("files", file, file.name));
+    // No Content-Type here: the browser adds the multipart boundary itself.
+    const response = await fetch(URL.INGEST_FILES, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${getToken()}` },
+      body: form,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.message || data.error || "Failed to upload documents");
+    }
+    pollIngestionStatus(agentId);
+    return data;
+  };
+
   const syncKnowledgeBaseSource = async (kb, index) => {
+    if (kb.type === "upload") {
+      const files = kbUploadFiles.get(kb);
+      if (!agentForm.id) {
+        showMessage("Save the agent first; the documents will upload automatically when you click 'Create Agent'.", "info");
+        return;
+      }
+      if (!files || !files.length) {
+        showMessage("Choose documents to upload first.", "error");
+        return;
+      }
+      setSyncingKbIndex(index);
+      try {
+        await uploadKbFiles(agentForm.id, files);
+        showMessage("Documents uploaded. They will be available after indexing completes.", "success");
+      } catch (error) {
+        console.error("KB upload error:", error);
+        showMessage(error.message || "Failed to upload documents", "error");
+      } finally {
+        setSyncingKbIndex(null);
+      }
+      return;
+    }
     const value = (kb.value || "").trim();
     if (!agentForm.id) {
       showMessage("Save the agent before syncing its knowledge base.", "error");
@@ -1624,6 +1674,12 @@ const Dashboard = ({ userRole, user, company }) => {
     setAgentForm(prev => {
       const newKB = [...prev.knowledgeBase];
       newKB[index][field] = value;
+      if (field === "type" && (value === "upload" || newKB[index].fileNames)) {
+        // Switching to or from "Upload documents": the old value (links or file names) no longer applies.
+        newKB[index].value = "";
+        delete newKB[index].fileNames;
+        kbUploadFiles.delete(newKB[index]);
+      }
       if (field === "type" && value === "website" && !newKB[index].crawl) {
         newKB[index].crawl = { ...DEFAULT_WEB_CRAWL_SETTINGS };
       }
@@ -1691,7 +1747,7 @@ const Dashboard = ({ userRole, user, company }) => {
     const kbResources = agentForm.knowledgeBase.filter(kb => (kb.value || "").trim());
 
     if (hasKbSelected && !kbResources.length) {
-      errors.kb = "Knowledge Base URL, OneDrive path, or SharePoint path is required when Knowledge Base is enabled.";
+      errors.kb = "A Knowledge Base URL, OneDrive path, SharePoint path, or uploaded document is required when Knowledge Base is enabled.";
     }
 
     if (hasApiSelected) {
@@ -1827,6 +1883,7 @@ const Dashboard = ({ userRole, user, company }) => {
         .map(kb => ({ url: kb.value.trim(), ...webCrawlPayload(kb) }));
       const oneDriveFolders = kbResources.filter(kb => kb.type === "onedrive").map(kb => kb.value.trim());
       const sharePointFolders = kbResources.filter(kb => kb.type === "sharepoint").map(kb => kb.value.trim());
+      const uploadedFiles = kbResources.filter(kb => kb.type === "upload").flatMap(kbUploadNames);
       const hasMicrosoftKbSource = oneDriveFolders.length > 0 || sharePointFolders.length > 0;
       let microsoftTokenForRequest = agentForm.microsoft_token;
       if (hasMicrosoftKbSource) {
@@ -1902,6 +1959,7 @@ const Dashboard = ({ userRole, user, company }) => {
           onedrive_folder_ids: oneDriveFolders,
           sharepoint_folder_id: sharePointFolders[0] || "",
           sharepoint_folder_ids: sharePointFolders,
+          uploaded_files: uploadedFiles,
           routing_profile: routingProfilePayload(agentForm.kbRoutingProfile),
           microsoft_token: microsoftTokenForRequest
         } : undefined,
@@ -1953,6 +2011,21 @@ const Dashboard = ({ userRole, user, company }) => {
         throw new Error(resData.message || resData.error || `Failed to ${isEdit ? 'update' : 'create'} agent configuration.`);
       }
 
+      // Saving an existing agent also uploads documents chosen on "Upload documents" rows.
+      if (isEdit && agentForm.id) {
+        for (const kb of kbResources) {
+          const pickedFiles = kb.type === "upload" ? kbUploadFiles.get(kb) : null;
+          if (!pickedFiles || !pickedFiles.length) continue;
+          try {
+            await uploadKbFiles(agentForm.id, pickedFiles);
+            kbUploadFiles.delete(kb);
+          } catch (uploadErr) {
+            console.error("Document upload failed:", uploadErr);
+            showMessage(uploadErr.message || "Document upload failed.", "error");
+          }
+        }
+      }
+
       // Automatically trigger sync for any configured KB source if this is a newly created agent
       const newAgentId = resData.id;
       if (!isEdit && newAgentId && kbResources.length) {
@@ -1963,6 +2036,18 @@ const Dashboard = ({ userRole, user, company }) => {
           (resData.automatic_ingestion?.started || []).map(item => `${item.source_type}::${item.source_value}`)
         );
         for (const kb of kbResources) {
+          if (kb.type === "upload") {
+            const pickedFiles = kbUploadFiles.get(kb);
+            if (pickedFiles && pickedFiles.length) {
+              try {
+                await uploadKbFiles(newAgentId, pickedFiles);
+              } catch (uploadErr) {
+                console.error("Document upload failed:", uploadErr);
+                showMessage(uploadErr.message || "Document upload failed.", "error");
+              }
+            }
+            continue;
+          }
           if (backendStartedSources.has(`${kb.type}::${kb.value.trim()}`)) {
             continue;
           }
@@ -2281,6 +2366,12 @@ const Dashboard = ({ userRole, user, company }) => {
     const sharePointFolders = kb.sharepoint_folder_ids || kb.sharepointFolderIds || kb.sharepoint_folder_id || kb.sharepointFolderId;
     const spFolders = Array.isArray(sharePointFolders) ? sharePointFolders : (sharePointFolders ? [sharePointFolders] : []);
     spFolders.filter(Boolean).forEach(folder => rows.push({ type: "sharepoint", value: folder }));
+
+    const uploaded = kb.uploaded_files || kb.uploadedFiles;
+    const uploadNames = (Array.isArray(uploaded) ? uploaded : (uploaded ? [uploaded] : [])).map(name => String(name).trim()).filter(Boolean);
+    if (uploadNames.length) {
+      rows.push({ type: "upload", value: uploadNames.join(", "), fileNames: uploadNames });
+    }
 
     return rows.length ? rows : [{ type: 'onedrive', value: '' }];
   };
@@ -4199,7 +4290,46 @@ const Dashboard = ({ userRole, user, company }) => {
                           <option value="onedrive" disabled={!allowsOneDrive}>OneDrive File/Folder {!allowsOneDrive && "(Business Tier Required)"}</option>
                           <option value="sharepoint" disabled={!allowsSharePoint}>SharePoint File/Folder {!allowsSharePoint && "(Plan Required)"}</option>
                           <option value="website">Website URL</option>
+                          <option value="upload">Upload documents (PDF, Word, ...)</option>
                         </select>
+                        {kb.type === 'upload' ? (
+                          <label
+                            style={{
+                              flex: 1,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '10px',
+                              cursor: 'pointer',
+                              background: 'rgba(0,0,0,0.2)',
+                              border: (validationErrors.kb && !(kb.value || "").trim()) ? '1.5px solid #ef4444' : '1px dashed rgba(176, 38, 255, 0.6)',
+                              color: '#fff',
+                              padding: '10px',
+                              borderRadius: '8px',
+                              minWidth: 0
+                            }}
+                          >
+                            <span style={{ background: 'rgba(146, 0, 220, 0.25)', padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              {kb.value ? 'Replace files' : 'Choose files'}
+                            </span>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '13px', color: kb.value ? '#fff' : 'rgba(255,255,255,0.5)' }}>
+                              {kb.value || "PDF, Word, PowerPoint, Excel, TXT, CSV (max 25 MB each)"}
+                            </span>
+                            <input
+                              type="file"
+                              multiple
+                              accept={KB_UPLOAD_ACCEPT}
+                              style={{ display: 'none' }}
+                              onChange={(e) => {
+                                const picked = Array.from(e.target.files || []);
+                                e.target.value = "";
+                                if (!picked.length) return;
+                                kbUploadFiles.set(kb, picked);
+                                updateKBLink(kIdx, 'fileNames', picked.map(file => file.name));
+                                updateKBLink(kIdx, 'value', picked.map(file => file.name).join(", "));
+                              }}
+                            />
+                          </label>
+                        ) : (
                         <input
                           type="text"
                           style={{
@@ -4220,6 +4350,7 @@ const Dashboard = ({ userRole, user, company }) => {
                           value={kb.value}
                           onChange={(e) => updateKBLink(kIdx, 'value', e.target.value)}
                         />
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -4230,7 +4361,7 @@ const Dashboard = ({ userRole, user, company }) => {
                             }
                           }}
                           disabled={syncingKbIndex !== null || loading || !(kb.value || "").trim()}
-                          title={!agentForm.id ? "Will auto-sync on creation" : `Sync ${kb.type === 'onedrive' ? 'OneDrive file/folder' : kb.type === 'sharepoint' ? 'SharePoint source' : 'website'} now`}
+                          title={!agentForm.id ? (kb.type === 'upload' ? "Will upload on creation" : "Will auto-sync on creation") : kb.type === 'upload' ? "Upload the chosen documents now" : `Sync ${kb.type === 'onedrive' ? 'OneDrive file/folder' : kb.type === 'sharepoint' ? 'SharePoint source' : 'website'} now`}
                           style={{
                             background: 'rgba(74, 222, 128, 0.12)',
                             border: '1px solid rgba(74, 222, 128, 0.35)',

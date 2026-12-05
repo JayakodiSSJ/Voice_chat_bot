@@ -84,3 +84,96 @@ def test_http_sinhala_voice_is_used_and_falls_back_to_piper(monkeypatch):
     monkeypatch.setattr(http_mod.requests, "post", boom)
     monkeypatch.setattr(http_mod.piper_sinhala_tts, "synthesize", lambda text: b"PIPER")
     assert http_mod.http_sinhala_tts.synthesize("ආයුබෝවන්") == b"PIPER"
+
+
+class FakeGeminiResponse:
+    def __init__(self, events, status=200, error=None):
+        self.status_code = status
+        self.ok = status < 400
+        self._error = error
+        self._lines = []
+        for event in events:
+            self._lines.append(b"data: " + json.dumps(event).encode())
+            self._lines.append(b"")
+
+    def json(self):
+        return {"error": {"message": self._error}} if self._error else {}
+
+    def iter_lines(self, decode_unicode=False):
+        return iter(self._lines)
+
+    def close(self):
+        pass
+
+
+def _chunk(text, thought=False, usage=None):
+    part = {"text": text}
+    if thought:
+        part["thought"] = True
+    event = {"candidates": [{"content": {"parts": [part]}}]}
+    if usage:
+        event["usageMetadata"] = usage
+    return event
+
+
+def test_gemini_stream_yields_text_skips_thoughts_and_sends_system_prompt(monkeypatch):
+    import gemini_chat_service as g
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    seen = {}
+
+    def post(url, **kwargs):
+        seen["url"], seen["body"] = url, kwargs["json"]
+        return FakeGeminiResponse(
+            [_chunk("hidden", thought=True), _chunk("ආයුබෝවන් "), _chunk("ඔබට.", usage={"promptTokenCount": 5, "candidatesTokenCount": 3, "totalTokenCount": 8})]
+        )
+
+    monkeypatch.setattr(g._SESSION, "post", post)
+    out = "".join(
+        g.stream_text(
+            instructions="be brief",
+            input_messages=[{"role": "assistant", "content": "skipped"}, {"role": "user", "content": "hi"}, {"role": "user", "content": "there"}],
+            max_output_tokens=50,
+        )
+    )
+    assert out == "ආයුබෝවන් ඔබට."
+    assert seen["body"]["systemInstruction"]["parts"][0]["text"] == "be brief"
+    assert [c["role"] for c in seen["body"]["contents"]] == ["user"]  # leading model turn dropped, user turns merged
+    assert "streamGenerateContent" in seen["url"]
+
+
+def test_gemini_retries_without_thinking_setting(monkeypatch):
+    import gemini_chat_service as g
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append("thinkingConfig" in kwargs["json"]["generationConfig"])
+        if len(calls) == 1:
+            return FakeGeminiResponse([], status=400, error="Thinking level is not supported")
+        return FakeGeminiResponse([_chunk("ok")])
+
+    monkeypatch.setattr(g._SESSION, "post", post)
+    assert "".join(g.stream_text(instructions="i", input_messages=[{"role": "user", "content": "q"}], max_output_tokens=10)) == "ok"
+    assert calls == [True, False]
+
+
+def test_voice_answer_falls_back_to_openai_when_gemini_fails_first(monkeypatch):
+    import gemini_chat_service as g
+
+    monkeypatch.setenv("VOICE_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    request = {"model": "m", "instructions": "i", "input_messages": [{"role": "user", "content": "q"}], "max_output_tokens": 10}
+
+    def boom(**kwargs):
+        raise RuntimeError("quota")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(g, "stream_text", boom)
+    monkeypatch.setattr(openai_service.openai_service, "stream_text", lambda **kw: iter(["from ", "openai"]))
+    out = "".join(svc.CustomAgentChatService._stream_gemini_then_openai("key", request))
+    assert out == "from openai"
+    assert g.voice_provider() == "gemini"
+    monkeypatch.delenv("VOICE_LLM_PROVIDER")
+    assert g.voice_provider() == "openai"

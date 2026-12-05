@@ -17,6 +17,7 @@ class RetrievalTranslationTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.service = RetrievalService()
         self.service.client = MagicMock()
+        self.service.client.scroll.return_value = ([], None)
 
     def test_sinhala_question_is_also_searched_in_english_and_results_merged(self):
         # The Sinhala vector finds the package chunk below the floor; the English one above it.
@@ -83,6 +84,31 @@ class RetrievalTranslationTests(unittest.TestCase):
 
         self.assertEqual(embed.call_args.kwargs["inputs"], ["ෆයිබර් පැකේජ"])
         self.assertEqual([p.id for p in points], ["pkg"])
+
+    def test_translation_is_given_the_agents_document_titles_and_terms(self):
+        self.service.client.scroll.return_value = (
+            [
+                SimpleNamespace(payload={"document_title": "Guide.pdf", "text": "Delivery orders: delivery takes 3 days."}),
+                SimpleNamespace(payload={"document_title": "Guide.pdf", "text": "Track your delivery and the order online."}),
+            ],
+            None,
+        )
+        self.service.client.search.return_value = [point("doc", 0.3, "Delivery")]
+        with (
+            patch("retrieval_service.openai_service.call_text", return_value="How long does delivery take?") as translate,
+            patch("retrieval_service.openai_service.create_embeddings", return_value=["v"]),
+        ):
+            details = {}
+            self.service.search_points(company_id=3, agent_id=5, question="ඩි ලිවරි කොච්චර කල්ද", details=details)
+            self.service.search_points(company_id=3, agent_id=5, question="ඩි ලිවරි කොච්චර කල්ද")
+
+        self.assertEqual(details, {"english_query": "How long does delivery take?"})
+        sent = translate.call_args.kwargs["input_messages"][0]["content"]
+        self.assertIn("Documents in the knowledge base: Guide.pdf\n", sent)
+        self.assertIn("Frequent knowledge base terms: delivery,", sent)
+        self.assertNotIn(" the,", sent)
+        self.assertIn("Question: ඩි ලිවරි කොච්චර කල්ද", sent)
+        self.assertEqual(self.service.client.scroll.call_count, 1)  # cached
 
     def test_translation_can_be_disabled(self):
         with patch.dict(os.environ, {"KB_TRANSLATE_QUERIES": "false"}), patch(

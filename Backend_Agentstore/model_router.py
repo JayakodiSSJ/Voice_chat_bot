@@ -44,6 +44,10 @@ class ModelRouter:
         task = (task_type or "").strip().lower()
         if task == "agent_answer":
             return self.large_model() if has_tool_results else self.small_model()
+        if task == "sinhala_voice_answer":
+            # gpt-4o-mini's spoken Sinhala was often ungrammatical and once invented a date; a stronger
+            # model (e.g. gpt-4o) can be set for Sinhala voice replies only, without the cost on other turns.
+            return _configured_model("OPENAI_SINHALA_VOICE_MODEL", self.small_model())
         if task in LARGE_TASKS:
             return self.large_model()
         if task in SMALL_TASKS:

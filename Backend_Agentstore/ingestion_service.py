@@ -661,6 +661,32 @@ class IngestionService:
             raise RuntimeError(f"No supported text content was indexed from {source_type} source. Skipped: {totals['skipped']}")
         return totals
 
+    def ingest_uploaded_file(
+        self,
+        *,
+        company_id: int,
+        agent_id: int,
+        source_id: int,
+        filename: str,
+        raw: bytes,
+        content_type: str = "",
+    ) -> dict[str, Any]:
+        """Index one document the admin uploaded (PDF, Word, PowerPoint, Excel, text...)."""
+        print(f"DEBUG ingest_uploaded_file: agent={agent_id} source={source_id} file={filename!r} bytes={len(raw)}", flush=True)
+        text = self._extract_file_text(filename, raw, content_type)
+        if not text:
+            raise RuntimeError(f"{filename}: no readable text found (unsupported file type or empty file).")
+        result = self._upsert_document(
+            company_id=company_id,
+            agent_id=agent_id,
+            source_id=source_id,
+            source_type="upload",
+            document_id=filename,
+            title=filename,
+            text=text,
+        )
+        return {"documents_found": 1, "chunks_indexed": result["chunks_indexed"], "skipped": []}
+
     def ingest_sharepoint_folder(
         self,
         *,
