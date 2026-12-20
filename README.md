@@ -260,6 +260,35 @@ voice with a Sri Lankan accent, run `python voice_tools/create_gemini_voice.py` 
 - **Where the time goes:** the backend log prints `TIMING stt`, `TIMING chat first sentence`,
   `TIMING tts-stream first audio` and `TIMING tts-stream total` for every turn.
 
+### Live mode (Gemini Live)
+
+The **LIVE** button on the voice screen switches to Gemini Live: one live connection hears the
+microphone and speaks back (`gemini-3.8-live`, male voice `Charon`), with natural turn-taking and
+interruption at any time. Sinhala, English and Singlish are detected automatically; the GB/LK
+buttons still lock the reply language. The standard pipeline (Whisper + Gemini speech) is unchanged
+and is used whenever LIVE is off, and automatically for agents with forms, APIs, databases or MCP tools.
+
+How it works:
+
+- `POST /api/auth/voice/live/session` checks the agent and quota, creates a **single-use token**
+  (valid to start a call for 1 minute; the Gemini API key never reaches the browser) and returns the
+  session setup: model, voice, the agent's instructions and the `search_documents` tool.
+- The browser connects straight to Google's Live WebSocket with that token and streams 16 kHz PCM.
+- When the model calls `search_documents`, the browser asks `POST /api/auth/voice/live/search`, which
+  runs the agent's knowledge-base search (with the Sinhala-to-English query translation) and returns
+  the results to the model. The tool is blocking, so the model answers from the documents.
+- After each exchange, `POST /api/auth/voice/live/turn` saves both transcripts to the chat history
+  and records the token usage reported by Gemini.
+- Google closes a connection after about 10 minutes; the browser reconnects with a new token and
+  the session-resumption handle, so the call continues.
+
+Settings (`Backend_Agentstore/.env`): `GEMINI_LIVE_MODEL` (default `gemini-3.8-live`),
+`GEMINI_LIVE_VOICE` (default `Charon`), `GEMINI_LIVE_SILENCE_MS` (pause that ends a turn, default 600),
+`GEMINI_LIVE_ENABLED=false` to turn Live off, `GEMINI_LIVE_WS_URL` to override the WebSocket URL.
+The nginx Content-Security-Policy allows `wss://generativelanguage.googleapis.com` for this.
+Use headphones when testing on a laptop: without them the agent can hear itself and stop mid-answer.
+Live calls count against the Gemini project's Live limits (free tier: about 5 simultaneous calls).
+
 ### Voice assistant setup and manual checks
 
 By default, voice runs locally with no Gemini usage limits: speech-to-text uses a

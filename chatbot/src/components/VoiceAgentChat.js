@@ -10,6 +10,8 @@ import { fetchTtsWithRetry, quotaErrorMessage } from "./voice/voiceRequests";
 import { splitIntoSpeechChunks } from "./voice/speechChunks";
 import { readSseEvents } from "./voice/sseEvents";
 import { createPcmStream, isPcmResponse, pcmStreamToWavBlob, playPcmStream } from "./voice/pcmStream";
+import { createLiveSession } from "./voice/liveSession";
+import { createMicStreamer, createPcmPlayer } from "./voice/liveAudio";
 import { URL } from "../urls";
 import { getToken } from "../auth/authClient";
 import "./VoiceAgentChat.css";
@@ -68,6 +70,8 @@ const NO_ANSWER_SINHALA = "සමාවෙන්න, ඒකට මට පිළ�
 // "auto" (default), "en" or "si". A new key, so everyone starts on Auto after this change.
 const VOICE_LANGUAGE_KEY = "voiceLanguageMode";
 const LANGUAGE_MODES = ["auto", "en", "si"];
+// "true" when the person turned on Live mode (Gemini Live speech-to-speech).
+const LIVE_MODE_KEY = "voiceLiveMode";
 const computeRms = (dataArray) => {
   let sumSquares = 0;
   for (let i = 0; i < dataArray.length; i += 1) {
@@ -190,6 +194,27 @@ const VoiceAgentChat = ({ userRole }) => {
   // Streamed Gemini speech (/voice/tts-stream); turned off for an older backend without it.
   const ttsStreamSupportedRef = useRef(true);
   const pcmPlayingRef = useRef(false);
+  // Live mode: one live Gemini connection hears the microphone and speaks back (voice/liveSession.js).
+  const [liveMode, setLiveMode] = useState(() => {
+    try {
+      return window.localStorage.getItem(LIVE_MODE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const chooseLiveMode = (on) => {
+    setLiveMode(on);
+    try {
+      window.localStorage.setItem(LIVE_MODE_KEY, on ? "true" : "false");
+    } catch {
+      /* the choice just is not remembered */
+    }
+  };
+  const liveSessionRef = useRef(null);
+  const liveMicRef = useRef(null);
+  const livePlayerRef = useRef(null);
+  const liveTurnRef = useRef({ index: 0, user: "", assistant: "", usage: null });
+  const liveSearchingRef = useRef(false);
   const audioContextRef = useRef(null);
   const voiceActivityDetectorRef = useRef(null);
   const silenceRafRef = useRef(null);
@@ -1250,9 +1275,214 @@ const VoiceAgentChat = ({ userRole }) => {
       });
   };
 
+  // --- Live mode (Gemini Live) ---------------------------------------------------------
+  // The browser talks to Gemini directly with a single-use token; the backend starts the session,
+  // searches the agent's documents when the model asks, and saves each finished exchange.
+
+  const jsonHeaders = () => {
+    const jwt = getToken();
+    return { "Content-Type": "application/json", ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}) };
+  };
+
+  const requestLiveSession = async () => {
+    const response = await fetch(URL.VOICE_LIVE_SESSION, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        agent_id: Number(agentId),
+        language,
+        // Earlier turns of this chat, so a new live call remembers what was already said.
+        history: turnsRef.current
+          .filter((turn) => (turn.role === "user" || turn.role === "assistant") && turn.text)
+          .slice(-12)
+          .map((turn) => ({ role: turn.role, content: turn.text })),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(
+        response.status === 429
+          ? quotaErrorMessage(data, response.headers?.get?.("Retry-After"))
+          : apiErrorMessage(data, response.status)
+      );
+      error.status = response.status;
+      throw error;
+    }
+    logVoiceDiagnostic("live_session_token", { model: data.model, voice: data.voice });
+    return data;
+  };
+
+  // Shows what is being said as it is transcribed: one user line and one agent line per exchange.
+  const showLiveText = (role, text) => {
+    const id = `live-${voiceSessionIdRef.current}-${liveTurnRef.current.index}-${role}`;
+    setTurns((prev) => {
+      const at = prev.findIndex((turn) => turn.id === id);
+      if (at < 0) return [...prev, { id, role, text }];
+      const next = [...prev];
+      next[at] = { ...next[at], text };
+      return next;
+    });
+  };
+
+  const saveLiveTurn = () => {
+    const turn = liveTurnRef.current;
+    liveTurnRef.current = { index: turn.index + 1, user: "", assistant: "", usage: null };
+    const userText = turn.user.trim();
+    const assistantText = turn.assistant.trim();
+    if (!userText && !assistantText) return;
+    void fetch(URL.VOICE_LIVE_TURN, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        agent_id: Number(agentId),
+        chat_session_id: activeChatIdRef.current,
+        user_text: userText,
+        assistant_text: assistantText,
+        usage: turn.usage,
+        turn_id: `${voiceSessionIdRef.current}-${turn.index}-${Date.now()}`,
+      }),
+    })
+      .then((response) => response.json().catch(() => ({})))
+      .then((data) => {
+        if (data.chat_session_id) activeChatIdRef.current = data.chat_session_id;
+      })
+      .catch((err) => console.warn("Live turn was not saved:", err));
+  };
+
+  const runLiveTool = async (call) => {
+    if (call?.name !== "search_documents") return { error: `Unknown tool: ${call?.name}` };
+    const started = performance.now();
+    const response = await fetch(URL.VOICE_LIVE_SEARCH, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ agent_id: Number(agentId), query: call.args?.query || "" }),
+    });
+    const data = await response.json().catch(() => ({}));
+    logVoiceDiagnostic("live_search", {
+      status: response.status,
+      results: data.results?.length ?? 0,
+      ms: Math.round(performance.now() - started),
+    });
+    return response.ok ? data : { results: [], error: "documents_unavailable" };
+  };
+
+  const stopLive = () => {
+    liveMicRef.current?.stop();
+    liveMicRef.current = null;
+    liveSessionRef.current?.close();
+    liveSessionRef.current = null;
+    livePlayerRef.current?.clear();
+    livePlayerRef.current = null;
+    liveSearchingRef.current = false;
+    if (liveTurnRef.current.user || liveTurnRef.current.assistant) saveLiveTurn();
+  };
+
+  const startLiveConversation = async () => {
+    setConversationMode(true);
+    voiceSessionIdRef.current += 1;
+    const sessionId = voiceSessionIdRef.current;
+    const isCurrent = () => sessionId === voiceSessionIdRef.current && continuousSessionRef.current;
+    setError("");
+    setAgentState("requesting_permission");
+    liveTurnRef.current = { index: 0, user: "", assistant: "", usage: null };
+    try {
+      // Created during the click, so the browser allows the agent's audio to play.
+      if (audioPlayerRef.current) await prepareSpeechAnalyser(audioPlayerRef.current);
+      const context = speechAudioContextRef.current;
+      if (!context) throw new Error("Live voice needs Web Audio, which this browser doesn't support.");
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      if (!isCurrent()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      setAgentState("processing");
+      await ensureActiveChatSession().catch(() => null);
+
+      const player = createPcmPlayer({
+        context,
+        destination: speechAnalyserRef.current || context.destination,
+        onIdle: () => {
+          if (isCurrent() && !liveSearchingRef.current) setAgentState("listening");
+        },
+      });
+      livePlayerRef.current = player;
+      const session = createLiveSession({
+        startSession: () => requestLiveSession(),
+        onAudio: (bytes) => {
+          if (!isCurrent()) return;
+          const wasPlaying = player.isPlaying();
+          player.push(bytes);
+          if (!wasPlaying) {
+            setAgentState("speaking");
+            startSpeechAnalyser(() => player.isPlaying());
+          }
+        },
+        onInterrupted: () => {
+          // The person started talking: stop the agent at once and listen.
+          player.clear();
+          stopSpeechAnalyser();
+          if (isCurrent()) setAgentState("listening");
+        },
+        onInputText: (text) => {
+          liveTurnRef.current.user += text;
+          showLiveText("user", liveTurnRef.current.user.trim());
+        },
+        onOutputText: (text) => {
+          liveTurnRef.current.assistant += text;
+          showLiveText("assistant", liveTurnRef.current.assistant.trim());
+        },
+        onTurnComplete: saveLiveTurn,
+        onUsage: (usage) => {
+          liveTurnRef.current.usage = usage;
+        },
+        onToolCall: runLiveTool,
+        onToolActivity: (active) => {
+          liveSearchingRef.current = active;
+          if (active && isCurrent() && !player.isPlaying()) setAgentState("processing");
+        },
+        onClose: (event) => {
+          if (!isCurrent()) return;
+          stopConversation();
+          setError(event?.reason ? `The live call ended: ${event.reason}` : "The live call ended. Press Start to talk again.");
+        },
+        onError: (err) => {
+          if (!isCurrent()) return;
+          stopConversation();
+          setError(err?.message || "The live call was interrupted. Press Start to talk again.");
+        },
+      });
+      liveSessionRef.current = session;
+      await session.connect();
+      if (!isCurrent()) {
+        session.close();
+        return;
+      }
+      liveMicRef.current = await createMicStreamer(stream, (samples) => session.sendAudio(samples));
+      setAgentState("listening");
+      logVoiceDiagnostic("live_connected");
+    } catch (err) {
+      if (sessionId !== voiceSessionIdRef.current) return;
+      console.error("Live voice error:", err);
+      stopLive();
+      if (err.status === 409) {
+        // Agents with forms, APIs, databases or MCP tools keep the standard voice mode.
+        chooseLiveMode(false);
+        setError("Live mode isn't available for this agent, so the standard voice mode is used.");
+        void startRecording();
+        return;
+      }
+      stopConversation();
+      setError(err?.message || "Could not start the live call.");
+    }
+  };
+
   const interruptSpeaking = ({ updateUi = true } = {}) => {
     speechActiveRef.current = false;
     pcmPlayingRef.current = false;
+    livePlayerRef.current?.clear();
     const audioEl = audioPlayerRef.current;
     if (audioEl) {
       audioEl.onended = null;
@@ -1277,6 +1507,7 @@ const VoiceAgentChat = ({ userRole }) => {
     transcriptionRequestControllerRef.current = null;
     speechRequestControllerRef.current?.abort();
     speechRequestControllerRef.current = null;
+    stopLive();
 
     const pcmRecorder = pcmRecorderRef.current;
     pcmRecorderRef.current = null;
@@ -1300,6 +1531,10 @@ const VoiceAgentChat = ({ userRole }) => {
       return;
     }
 
+    if (liveMode) {
+      void startLiveConversation();
+      return;
+    }
     setConversationMode(true);
     voiceSessionIdRef.current += 1;
     setError("");
@@ -1338,7 +1573,7 @@ const VoiceAgentChat = ({ userRole }) => {
     : {
         idle: "Start a voice conversation",
         requesting_permission: "Requesting microphone access...",
-        listening: "Listening...",
+        listening: liveMode && conversationActive ? "Live: just talk, you can interrupt anytime" : "Listening...",
         recording: "Listening...",
         processing: "Thinking...",
         speaking: "Speaking — tap Stop to end the conversation",
@@ -1378,12 +1613,32 @@ const VoiceAgentChat = ({ userRole }) => {
                 {lang.badge}
               </button>
             ))}
+            <button
+              type="button"
+              className={`voice-agent-language-btn voice-agent-live-btn${liveMode ? " active" : ""}`}
+              onClick={() => chooseLiveMode(!liveMode)}
+              disabled={conversationActive}
+              aria-pressed={liveMode}
+              aria-label="Live mode"
+              title={
+                liveMode
+                  ? "Live mode is on: talk naturally and interrupt anytime (Gemini Live)"
+                  : "Turn on Live mode (Gemini Live)"
+              }
+            >
+              LIVE
+            </button>
           </div>
 
           <button
             type="button"
             className="voice-agent-playback-toggle"
             onClick={() => {
+              if (liveMode && continuousSessionRef.current) {
+                // Live mode: just stop the agent's current answer; the call keeps listening.
+                livePlayerRef.current?.clear();
+                return;
+              }
               if (speechActiveRef.current) {
                 speechRequestControllerRef.current?.abort();
                 interruptSpeaking();

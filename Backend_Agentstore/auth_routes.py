@@ -51,6 +51,8 @@ from gemini_service import (
     select_tts_provider,
 )
 from whisper_stt_service import stt_provider, whisper_stt
+import gemini_live_service
+from retrieval_service import retrieval_service
 from token_usage import TokenUsageCollector, capture_token_usage, use_token_collector
 from agent_deployment_service import agent_deployment_service
 from custom_agent_chat_service import custom_agent_chat_service
@@ -5289,6 +5291,270 @@ def register_auth_routes(app, mail) -> None:
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Accel-Buffering"] = "no"
         return response
+
+    # --- Gemini Live (speech-to-speech) -------------------------------------------------------
+    # The browser talks to Gemini directly with a single-use token; these routes only start the
+    # session, search the agent's documents for it, and save each finished exchange.
+
+    def _live_agent_context(agent_code: str):
+        """(context, None) for a usable agent of the caller's company, or (None, error response)."""
+        if not agent_code:
+            return None, _json_error(400, "missing_agent", "agent_id is required.")
+        company_id = int(request.auth["company_id"])
+        user_id = int(request.auth.get("user_id") or 0)
+        with get_conn() as conn:
+            company_row = fetch_one(
+                conn,
+                "SELECT id, created_at, subscription_tier, subscription_status, subscription_expires_at FROM company WHERE id = ?",
+                (company_id,),
+            )
+            company = dict(company_row) if company_row else None
+            if not company:
+                return None, _json_error(401, "invalid_company", "Invalid session. Please login again.")
+            if company["subscription_status"] == "expired":
+                return None, _json_error(402, "subscription_expired", "Your workspace subscription has expired. Please renew your subscription to continue chatting.")
+            agent_row = _resolve_custom_agent(conn, company_id, agent_code)
+            agent = dict(agent_row) if agent_row else None
+            if not agent:
+                return None, _json_error(404, "agent_not_found", "Custom agent was not found.")
+            tier = (company["subscription_tier"] or "free").lower()
+            packages = load_packages_config(conn)
+            package_info = packages.get(tier) or packages.get("free")
+            expiry_days = int(package_info.get("agent_expiry_days") or 30)
+        if is_agent_expired(agent.get("created_at"), company.get("subscription_expires_at"), expiry_days):
+            return None, _json_error(402, "agent_expired", "This agent's subscription has expired. Please contact your administrator to repay.")
+        try:
+            agent_config = json.loads(agent["configuration"] or "{}")
+        except Exception:
+            agent_config = {}
+        return {
+            "company_id": company_id,
+            "user_id": user_id,
+            "agent": agent,
+            "agent_id": int(agent["id"]),
+            "config": agent_config,
+        }, None
+
+    @app.route("/api/auth/voice/live/session", methods=["POST"])
+    @require_auth(app)
+    def voice_live_session():
+        """Start a Gemini Live call: returns a single-use token, the WebSocket URL and the setup
+        message (model, male voice, the agent's instructions and the document-search tool).
+        Body: {"agent_id", "language": "auto"|"en"|"si"}. Agents that use forms, APIs, databases or
+        MCP tools get 409 "live_unavailable" and the screen keeps the standard voice pipeline."""
+        if not gemini_live_service.live_enabled():
+            return _json_error(503, "live_unavailable", "Live voice is not available: the Gemini API is not configured.")
+        data = request.get_json(silent=True) or {}
+        context, error = _live_agent_context(str(data.get("agent_id") or data.get("agent_code") or "").strip())
+        if error is not None:
+            return error
+        if not custom_agent_chat_service.voice_fast_path_available(context["config"]):
+            return _json_error(409, "live_unavailable", "This agent uses tools, so it uses the standard voice mode.")
+        language = str(data.get("language") or "").strip().lower()
+        language = language if language in {"en", "si"} else None
+
+        with get_conn() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                quota_usage = _check_chat_quota(conn, context["company_id"], context["user_id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        if not quota_usage.get("allowed"):
+            user_quota = quota_usage.get("user_quota") if isinstance(quota_usage.get("user_quota"), dict) else {}
+            return jsonify(
+                {
+                    "error": user_quota.get("error") or "monthly_token_limit_reached",
+                    "message": user_quota.get("message") or "Your workspace has reached its monthly token limit. Please upgrade your package or wait until the next renewal period.",
+                }
+            ), 429
+
+        has_kb = custom_agent_chat_service.has_knowledge_base(context["config"])
+        base = custom_agent_chat_service.build_answer_request(
+            agent_name=context["agent"]["name"],
+            question="",
+            history=[],
+            context_blocks=[],
+            response_mode="voice",
+            language=language,
+        )["instructions"]
+        voice_rules = custom_agent_chat_service.voice_language_rules()
+        history = data.get("history") if isinstance(data.get("history"), list) else []
+        instructions = gemini_live_service.live_instructions(
+            base,
+            has_knowledge_base=has_kb,
+            language=language,
+            sinhala_rules=voice_rules.get("si"),
+            english_rules=voice_rules.get("en"),
+            history=history,
+        )
+        try:
+            token = gemini_live_service.create_session_token()
+        except GeminiAPIError as exc:
+            if exc.status_code == 429:
+                return _voice_quota_error(exc, "live voice")
+            if exc.status_code in {401, 403}:
+                return _json_error(503, "gemini_not_configured", "Gemini Live access is not available for this API key.")
+            print(f"ERROR Gemini Live token failed: status {exc.status_code}: {exc}", flush=True)
+            return _json_error(502, "live_session_failed", "Could not start a live voice session. Please try again.")
+        except (requests.RequestException, RuntimeError) as exc:
+            print(f"ERROR Gemini Live token failed: {type(exc).__name__}: {exc}", flush=True)
+            return _json_error(502, "live_session_failed", "Could not start a live voice session. Please try again.")
+
+        print(
+            f"INFO Live session started agent={context['agent_id']} model={gemini_live_service.live_model()} "
+            f"voice={gemini_live_service.live_voice()} language={language or 'auto'} kb={has_kb} "
+            f"history_turns={len(history)}",
+            flush=True,
+        )
+        return jsonify(
+            {
+                "token": token["token"],
+                "expires_at": token["expires_at"],
+                "ws_url": gemini_live_service.ws_url(),
+                "setup": gemini_live_service.build_setup(instructions=instructions, has_knowledge_base=has_kb),
+                "model": gemini_live_service.live_model(),
+                "voice": gemini_live_service.live_voice(),
+                "input_sample_rate": gemini_live_service.INPUT_SAMPLE_RATE,
+                "output_sample_rate": gemini_live_service.OUTPUT_SAMPLE_RATE,
+                "search_tool": gemini_live_service.SEARCH_TOOL_NAME if has_kb else None,
+            }
+        )
+
+    @app.route("/api/auth/voice/live/search", methods=["POST"])
+    @require_auth(app)
+    def voice_live_search():
+        """Run the agent's document search for a Live call's search_documents tool call.
+        Always answers 200 with {"results": [...]}, so the model can say what it found or that the
+        documents are unavailable. Body: {"agent_id", "query"}."""
+        data = request.get_json(silent=True) or {}
+        context, error = _live_agent_context(str(data.get("agent_id") or "").strip())
+        if error is not None:
+            return error
+        query = str(data.get("query") or "").strip()[:500]
+        if not query:
+            return jsonify({"results": [], "note": "Empty search query."})
+        started = time.perf_counter()
+        collector = TokenUsageCollector()
+        results: list[dict[str, Any]] = []
+        failure = None
+        try:
+            with use_token_collector(collector):
+                points = retrieval_service.search_points(
+                    company_id=context["company_id"],
+                    agent_id=context["agent_id"],
+                    question=query,
+                    top_k=5,
+                    min_score=custom_agent_chat_service.voice_min_similarity(),
+                )
+            for point in points:
+                payload = point.payload or {}
+                text = " ".join(str(payload.get("text") or "").split())
+                if text:
+                    results.append(
+                        {
+                            "title": str(payload.get("document_title") or payload.get("document_id") or "Document"),
+                            "text": text[:1500],
+                        }
+                    )
+        except Exception as exc:  # The model is told the documents are unavailable instead.
+            failure = exc
+            print(f"WARN Live document search failed: {type(exc).__name__}: {exc}", flush=True)
+        if collector.events:
+            try:
+                with get_conn() as conn:
+                    _record_chat_token_usage(conn, context["company_id"], context["user_id"], collector)
+                    conn.commit()
+            except Exception as exc:
+                print(f"WARN Live search usage was not recorded: {exc}", flush=True)
+        print(f"TIMING live search: {time.perf_counter() - started:.2f}s, {len(results)} result(s) for {query[:80]!r}", flush=True)
+        if failure is not None:
+            return jsonify({"results": [], "error": "documents_unavailable", "note": "The documents can't be reached right now."})
+        if not results:
+            return jsonify({"results": [], "note": "Nothing in the documents matches this question."})
+        return jsonify({"results": results})
+
+    @app.route("/api/auth/voice/live/turn", methods=["POST"])
+    @require_auth(app)
+    def voice_live_turn():
+        """Save one finished Live exchange to the chat history and record its token usage.
+        Body: {"agent_id", "chat_session_id", "user_text", "assistant_text", "usage", "turn_id"}."""
+        data = request.get_json(silent=True) or {}
+        context, error = _live_agent_context(str(data.get("agent_id") or "").strip())
+        if error is not None:
+            return error
+        company_id, user_id, agent_id = context["company_id"], context["user_id"], context["agent_id"]
+        user_text = " ".join(str(data.get("user_text") or "").split())[:4000]
+        assistant_text = " ".join(str(data.get("assistant_text") or "").split())[:4000]
+        chat_session_id = None
+        if data.get("chat_session_id") not in (None, ""):
+            try:
+                chat_session_id = int(data.get("chat_session_id"))
+            except (TypeError, ValueError):
+                return _json_error(400, "invalid_chat_session", "Chat session id must be a number.")
+
+        collector = TokenUsageCollector()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        turn_id = str(data.get("turn_id") or "").strip()[:80]
+        if usage:
+            collector.add(
+                response_id=f"live-{company_id}-{user_id}-{turn_id}" if turn_id else None,
+                model=gemini_live_service.live_model(),
+                usage={
+                    "input_tokens": usage.get("promptTokenCount"),
+                    "output_tokens": (usage.get("responseTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0),
+                    "total_tokens": usage.get("totalTokenCount"),
+                },
+            )
+        result: dict[str, Any] = {"chat_session_id": chat_session_id}
+        quota = None
+        try:
+            with get_conn() as conn:
+                if collector.events:
+                    quota = _record_chat_token_usage(conn, company_id, user_id, collector)
+                if user_id and (user_text or assistant_text):
+                    if chat_session_id is not None:
+                        row = _get_chat_session(conn, company_id=company_id, agent_id=agent_id, user_id=user_id, session_id=chat_session_id)
+                        chat_session = dict(row) if row else None
+                    else:
+                        chat_session = dict(_create_chat_session(conn, company_id=company_id, agent_id=agent_id, user_id=user_id, title=None))
+                    if chat_session:
+                        session_id = int(chat_session["id"])
+                        if user_text:
+                            _save_chat_message(
+                                conn, company_id=company_id, agent_id=agent_id, user_id=user_id,
+                                chat_session_id=session_id, message_type="user", content=user_text,
+                            )
+                        if assistant_text:
+                            _save_chat_message(
+                                conn, company_id=company_id, agent_id=agent_id, user_id=user_id,
+                                chat_session_id=session_id, message_type="bot", action_type="message", content=assistant_text,
+                                payload={"sources": [], "quickReplies": [], "apiResults": [], "form": None, "mode": "live"},
+                            )
+                        now = utcnow_iso()
+                        title = chat_session.get("title")
+                        if title == "New chat" and user_text:
+                            title = _fallback_contextual_chat_title(user_text)
+                        conn.execute(
+                            "UPDATE custom_agent_chat_sessions SET title = ?, updated_at = ? "
+                            "WHERE id = ? AND company_id = ? AND agent_id = ? AND user_id = ?",
+                            (title, now, session_id, company_id, agent_id, user_id),
+                        )
+                        result["chat_session_id"] = session_id
+                        result["chat_session_title"] = title
+                conn.commit()
+        except Exception as exc:
+            print(f"WARN Live turn was not saved: {type(exc).__name__}: {exc}", flush=True)
+            return _json_error(500, "live_turn_not_saved", "The conversation turn could not be saved.")
+        if quota:
+            result["quota"] = {
+                "tier": quota.get("tier"),
+                "monthly_token_limit": quota.get("monthly_token_limit"),
+                "tokens_used": quota.get("tokens_used"),
+                "tokens_remaining": quota.get("tokens_remaining"),
+            }
+        return jsonify(result)
 
     @app.route("/api/auth/agent-configurations/<int:agent_id>/form-submissions", methods=["POST"])
     @app.route("/api/auth/custom-agents/<int:agent_id>/form-submissions", methods=["POST"])

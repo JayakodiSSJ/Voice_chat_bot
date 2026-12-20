@@ -16,6 +16,9 @@ export const URL = {
     VOICE_STT: `${BASE_URL}/auth/voice/stt`,
     VOICE_TTS: `${BASE_URL}/auth/voice/tts`,
     VOICE_TTS_STREAM: `${BASE_URL}/auth/voice/tts-stream`,
+    VOICE_LIVE_SESSION: `${BASE_URL}/auth/voice/live/session`,
+    VOICE_LIVE_SEARCH: `${BASE_URL}/auth/voice/live/search`,
+    VOICE_LIVE_TURN: `${BASE_URL}/auth/voice/live/turn`,
     VOICE_CHAT_STREAM: `${BASE_URL}/auth/voice/chat-stream`,
 
     AUTH_LOGIN: `${BASE_URL}/auth/login`,

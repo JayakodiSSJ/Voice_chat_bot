@@ -1342,23 +1342,10 @@ class CustomAgentChatService:
             print(f"WARN: Gemini answer failed ({type(exc).__name__}: {exc}); using OpenAI.", flush=True)
         yield from openai_service.stream_text(api_key=api_key, **request)
 
-    def build_answer_request(
-        self,
-        *,
-        agent_name: str,
-        question: str,
-        history: list[dict[str, str]],
-        context_blocks: list[str],
-        api_results: list[dict[str, Any]] | None = None,
-        response_mode: str = "text",
-        language: str | None = None,
-        question_hint: str | None = None,
-    ) -> dict[str, Any]:
-        if response_mode == "voice" and (language or "").lower() == "si" and not api_results:
-            model = model_router.choose("sinhala_voice_answer")
-        else:
-            model = model_router.choose("agent_answer", has_tool_results=bool(api_results))
-        voice_language_rule = {
+    @staticmethod
+    def voice_language_rules() -> dict[str, str]:
+        """Spoken-reply language and style rules for a turn known to be Sinhala ("si") or English ("en")."""
+        return {
             "si": (
                 "- The person is speaking Sinhala (or Singlish / Sinhala mixed with English): reply in Sinhala written in Sinhala "
                 "letters, never a full English sentence.\n"
@@ -1400,12 +1387,32 @@ class CustomAgentChatService:
                 "- Sri Lankan names, places and local terms stay exactly as the document writes them.\n"
                 "- Keep it to 1-3 short sentences, starting with a short first sentence so speech can begin quickly."
             ),
-        }.get(
-            (language or "").lower(),
-            "- Reply in exactly ONE language, the language of the user's latest message: English question -> casual, friendly English; "
-            "Sinhala, Singlish or Sinhala-English mixed question -> friendly spoken Sinhala in Sinhala letters, keeping in English the "
-            "words Sri Lankans normally say in English.",
-        )
+        }
+
+    # A voice turn whose language is not known: answer in the language of the message.
+    AUTO_VOICE_LANGUAGE_RULE = (
+        "- Reply in exactly ONE language, the language of the user's latest message: English question -> casual, friendly English; "
+        "Sinhala, Singlish or Sinhala-English mixed question -> friendly spoken Sinhala in Sinhala letters, keeping in English the "
+        "words Sri Lankans normally say in English."
+    )
+
+    def build_answer_request(
+        self,
+        *,
+        agent_name: str,
+        question: str,
+        history: list[dict[str, str]],
+        context_blocks: list[str],
+        api_results: list[dict[str, Any]] | None = None,
+        response_mode: str = "text",
+        language: str | None = None,
+        question_hint: str | None = None,
+    ) -> dict[str, Any]:
+        if response_mode == "voice" and (language or "").lower() == "si" and not api_results:
+            model = model_router.choose("sinhala_voice_answer")
+        else:
+            model = model_router.choose("agent_answer", has_tool_results=bool(api_results))
+        voice_language_rule = self.voice_language_rules().get((language or "").lower(), self.AUTO_VOICE_LANGUAGE_RULE)
         response_style = (
             f"""
 Speaking style:
