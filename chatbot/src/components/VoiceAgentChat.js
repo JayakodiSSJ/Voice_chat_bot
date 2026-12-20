@@ -9,6 +9,7 @@ import { createVoiceActivityDetector } from "./voice/voiceActivity";
 import { fetchTtsWithRetry, quotaErrorMessage } from "./voice/voiceRequests";
 import { splitIntoSpeechChunks } from "./voice/speechChunks";
 import { readSseEvents } from "./voice/sseEvents";
+import { createPcmStream, isPcmResponse, pcmStreamToWavBlob, playPcmStream } from "./voice/pcmStream";
 import { URL } from "../urls";
 import { getToken } from "../auth/authClient";
 import "./VoiceAgentChat.css";
@@ -64,7 +65,9 @@ const NOT_HEARD_ENGLISH = "Sorry, I didn't catch that. Could you say it again?";
 const NOT_HEARD_SINHALA = "සමාවෙන්න, මට ඒක හරියට ඇහුණේ නැහැ. කරුණාකර නැවත කියන්න.";
 const NO_ANSWER_ENGLISH = "Sorry, I don't have an answer for that.";
 const NO_ANSWER_SINHALA = "සමාවෙන්න, ඒකට මට පිළිතුරක් නැහැ.";
-const VOICE_LANGUAGE_KEY = "voiceLanguage";
+// "auto" (default), "en" or "si". A new key, so everyone starts on Auto after this change.
+const VOICE_LANGUAGE_KEY = "voiceLanguageMode";
+const LANGUAGE_MODES = ["auto", "en", "si"];
 const computeRms = (dataArray) => {
   let sumSquares = 0;
   for (let i = 0; i < dataArray.length; i += 1) {
@@ -132,12 +135,18 @@ const VoiceAgentChat = ({ userRole }) => {
   const [serviceDisconnected, setServiceDisconnected] = useState(false);
   const [language, setLanguage] = useState(() => {
     try {
-      return window.localStorage.getItem(VOICE_LANGUAGE_KEY) === "si" ? "si" : "en";
+      const saved = window.localStorage.getItem(VOICE_LANGUAGE_KEY);
+      return LANGUAGE_MODES.includes(saved) ? saved : "auto";
     } catch {
-      return "en";
+      return "auto";
     }
   });
+  // Language of the current conversation turn ("en" or "si"). On Auto it follows what the
+  // person last spoke, as reported by speech recognition; otherwise it is the chosen language.
+  const turnLanguageRef = useRef(language === "auto" ? null : language);
+  const replyLanguage = () => (language === "auto" ? turnLanguageRef.current : language);
   const chooseLanguage = (code) => {
+    if (code !== "auto") turnLanguageRef.current = code;
     setLanguage(code);
     try {
       window.localStorage.setItem(VOICE_LANGUAGE_KEY, code);
@@ -178,6 +187,9 @@ const VoiceAgentChat = ({ userRole }) => {
   const speechAnalyserDataRef = useRef(null);
   const speechAnalyserFrameRef = useRef(null);
   const speechAudioLevelRef = useRef(0);
+  // Streamed Gemini speech (/voice/tts-stream); turned off for an older backend without it.
+  const ttsStreamSupportedRef = useRef(true);
+  const pcmPlayingRef = useRef(false);
   const audioContextRef = useRef(null);
   const voiceActivityDetectorRef = useRef(null);
   const silenceRafRef = useRef(null);
@@ -236,13 +248,19 @@ const VoiceAgentChat = ({ userRole }) => {
     }
   };
 
-  const startSpeechAnalyser = (audioElement) => {
+  // Follows the speech loudness for the avatar's mouth while `audioElementOrIsPlaying` (the audio
+  // element, or a function saying whether streamed speech is still playing) is playing.
+  const startSpeechAnalyser = (audioElementOrIsPlaying) => {
     if (!speechAnalyserRef.current || !speechAnalyserDataRef.current) return;
     if (speechAnalyserFrameRef.current !== null) {
       cancelAnimationFrame(speechAnalyserFrameRef.current);
     }
+    const isPlaying =
+      typeof audioElementOrIsPlaying === "function"
+        ? audioElementOrIsPlaying
+        : () => !audioElementOrIsPlaying.paused && !audioElementOrIsPlaying.ended;
     const sample = () => {
-      if (audioElement.paused || audioElement.ended) {
+      if (!isPlaying()) {
         speechAudioLevelRef.current = 0;
         speechAnalyserFrameRef.current = null;
         return;
@@ -394,7 +412,9 @@ const VoiceAgentChat = ({ userRole }) => {
 
     const fetchChunkAudio = async (chunkText, index) => {
       const jwt = getToken();
-      const response = await fetchTtsWithRetry(URL.VOICE_TTS, {
+      const requestStartedAt = performance.now();
+      const useStream = ttsStreamSupportedRef.current;
+      const response = await fetchTtsWithRetry(useStream ? URL.VOICE_TTS_STREAM : URL.VOICE_TTS, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -404,7 +424,17 @@ const VoiceAgentChat = ({ userRole }) => {
         signal,
       });
       const provider = response.headers?.get?.("X-Speech-Provider") || "unknown";
-      logVoiceDiagnostic("tts_response", { chunk: index, status: response.status, provider });
+      logVoiceDiagnostic("tts_response", {
+        chunk: index,
+        status: response.status,
+        provider,
+        waitMs: Math.round(performance.now() - requestStartedAt),
+      });
+      if (useStream && response.status === 404) {
+        // An older backend without streamed speech: use the whole-sentence route from now on.
+        ttsStreamSupportedRef.current = false;
+        return fetchChunkAudio(chunkText, index);
+      }
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         logVoiceDiagnostic("tts_failed", { chunk: index, status: response.status, errorCode: data.error || "unknown" });
@@ -416,6 +446,8 @@ const VoiceAgentChat = ({ userRole }) => {
         }
         throw new Error(apiErrorMessage(data, response.status));
       }
+      // Gemini speech arrives as a stream and starts playing with its first piece.
+      if (isPcmResponse(response)) return createPcmStream(response);
       const audioBlob = await response.blob();
       if (!audioBlob.size || !audioBlob.type.startsWith("audio/")) {
         throw new Error("The speech service returned an empty or unsupported audio response.");
@@ -474,6 +506,27 @@ const VoiceAgentChat = ({ userRole }) => {
           });
       });
 
+    // Streamed speech plays through Web Audio (and the avatar's analyser) as it arrives.
+    const playStreamedChunk = async (audioEl, stream) => {
+      const context = speechAudioContextRef.current;
+      const destination = speechAnalyserRef.current || context?.destination;
+      if (context?.state === "suspended") await context.resume().catch(() => {});
+      if (!context || !destination || context.state !== "running") {
+        // No usable Web Audio (missing, or held suspended by the browser's autoplay rules): wait for
+        // the whole sentence and play it as a normal file, so the turn never hangs in silence.
+        await stream.finished;
+        if (stream.error && !stream.bytes) throw stream.error;
+        return playChunk(audioEl, pcmStreamToWavBlob(stream));
+      }
+      pcmPlayingRef.current = true;
+      startSpeechAnalyser(() => pcmPlayingRef.current);
+      try {
+        await playPcmStream({ stream, context, destination, signal });
+      } finally {
+        pcmPlayingRef.current = false;
+      }
+    };
+
     try {
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
       const currentAudio = audioPlayerRef.current;
@@ -526,8 +579,9 @@ const VoiceAgentChat = ({ userRole }) => {
           if (!sessionIsCurrent()) return;
           setAgentState("speaking");
         }
-        logVoiceDiagnostic("playback_started", { chunk: index, bytes: audioBlob.size });
-        await playChunk(audioEl, audioBlob);
+        logVoiceDiagnostic("playback_started", { chunk: index, bytes: audioBlob.size ?? "streamed" });
+        if (audioBlob?.kind === "pcm") await playStreamedChunk(audioEl, audioBlob);
+        else await playChunk(audioEl, audioBlob);
         if (!sessionIsCurrent()) return;
       }
       if (feedError) throw feedError;
@@ -588,7 +642,7 @@ const VoiceAgentChat = ({ userRole }) => {
         chat_session_id: chatSessionId,
         question,
         history,
-        language,
+        language: replyLanguage(),
       }),
       signal: requestController.signal,
     });
@@ -639,7 +693,7 @@ const VoiceAgentChat = ({ userRole }) => {
             }
           }
           if (!assembled) {
-            const fallback = language === "si" ? NO_ANSWER_SINHALA : NO_ANSWER_ENGLISH;
+            const fallback = replyLanguage() === "si" ? NO_ANSWER_SINHALA : NO_ANSWER_ENGLISH;
             setTurns((prev) => [...prev, { role: "assistant", text: fallback }]);
             push(fallback);
           }
@@ -694,7 +748,7 @@ const VoiceAgentChat = ({ userRole }) => {
           database_profile_name: null,
           history,
           response_mode: "voice",
-          language,
+          language: replyLanguage(),
           shown_form_ids: [],
           dismissed_form_ids: [],
         }),
@@ -939,6 +993,8 @@ const VoiceAgentChat = ({ userRole }) => {
       const formData = new FormData();
       formData.append("audio", wavBlob, "voice-input.wav");
       formData.append("language", language);
+      // On Auto, a clip too short to judge ("ok") keeps the previous turn's language.
+      if (turnLanguageRef.current) formData.append("previous_language", turnLanguageRef.current);
 
       const jwt = getToken();
       logVoiceDiagnostic("stt_request_started");
@@ -971,6 +1027,14 @@ const VoiceAgentChat = ({ userRole }) => {
       }
 
       setServiceDisconnected(false);
+      // Answer in the language the person spoke (Auto), or the language chosen on the screen.
+      const turnLanguage = language === "auto" ? data.reply_language || turnLanguageRef.current : language;
+      if (turnLanguage === "en" || turnLanguage === "si") turnLanguageRef.current = turnLanguage;
+      logVoiceDiagnostic("language_selected", {
+        mode: language,
+        replyLanguage: turnLanguageRef.current,
+        source: data.language_source || null,
+      });
       const heard = (data.text || "").trim();
       logVoiceDiagnostic("stt_succeeded", { transcriptPresent: Boolean(heard) });
       if (!heard) {
@@ -978,7 +1042,7 @@ const VoiceAgentChat = ({ userRole }) => {
         // empty results, e.g. from background noise, stay quiet so the agent does not nag.
         emptyTranscriptStreakRef.current += 1;
         if (emptyTranscriptStreakRef.current === 1) {
-          speak(language === "si" ? NOT_HEARD_SINHALA : NOT_HEARD_ENGLISH, { autoListen: true });
+          speak(replyLanguage() === "si" ? NOT_HEARD_SINHALA : NOT_HEARD_ENGLISH, { autoListen: true });
         } else {
           resumeConversationListening();
         }
@@ -1188,6 +1252,7 @@ const VoiceAgentChat = ({ userRole }) => {
 
   const interruptSpeaking = ({ updateUi = true } = {}) => {
     speechActiveRef.current = false;
+    pcmPlayingRef.current = false;
     const audioEl = audioPlayerRef.current;
     if (audioEl) {
       audioEl.onended = null;

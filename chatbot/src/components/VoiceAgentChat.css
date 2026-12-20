@@ -32,7 +32,8 @@
 }
 
 .voice-agent-language-btn {
-  width: 32px;
+  min-width: 32px;
+  padding: 0 7px;
   height: 32px;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.12);

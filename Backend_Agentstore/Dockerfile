@@ -94,4 +94,7 @@ EXPOSE 5000
 
 # Define the command to run the Flask application using Gunicorn
 # Local speech models run on the CPU, so allow requests longer than gunicorn's 30 s default.
-CMD ["gunicorn", "app:app", "-b", "0.0.0.0:5000", "-w", "4", "--timeout", "120"]
+# Threaded workers: one voice turn holds a streamed answer plus look-ahead speech requests at once,
+# which queued behind each other with single-request workers. Two workers also halve the memory
+# used by the per-worker copies of the speech models.
+CMD ["gunicorn", "app:app", "-b", "0.0.0.0:5000", "-w", "2", "-k", "gthread", "--threads", "8", "--timeout", "120"]

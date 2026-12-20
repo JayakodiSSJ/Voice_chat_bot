@@ -170,6 +170,61 @@ class WhisperSTTTests(unittest.TestCase):
             service.transcribe(make_wav())
         self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "ta")
 
+    def test_detailed_result_reports_the_language_used(self):
+        service = WhisperSTT()
+        service._model = fake_model(["Hello"])
+        service._detector = fake_model([], [("en", 0.8), ("si", 0.01)])
+
+        result = service.transcribe_detailed(make_wav())
+        self.assertEqual(result["text"], "Hello")
+        self.assertEqual(result["language"], "en")
+        self.assertEqual(result["language_source"], "detected")
+        self.assertAlmostEqual(result["english_probability"], 0.8)
+
+        result = service.transcribe_detailed(make_wav(), language_code="si-LK")
+        self.assertEqual((result["language"], result["language_source"]), ("si", "chosen"))
+
+    def test_short_clip_keeps_the_previous_language(self):
+        service = WhisperSTT()
+        service._model = fake_model(["ok"])
+        service._detector = fake_model([], [("en", 0.9)])
+        quarter_second = np.zeros(4000, dtype=np.float32)
+
+        with patch("whisper_stt_service._vad_speech", return_value=quarter_second):
+            result = service.transcribe_detailed(make_wav(), fallback_language="si")
+        self.assertEqual((result["language"], result["language_source"]), ("si", "previous"))
+        self.assertEqual(service._model.transcribe.call_args.kwargs["language"], "si")
+        service._detector.detect_language.assert_not_called()
+
+    def test_short_clip_without_a_previous_language_is_still_detected(self):
+        service = WhisperSTT()
+        service._model = fake_model(["ok"])
+        service._detector = fake_model([], [("en", 0.9)])
+
+        with patch("whisper_stt_service._vad_speech", return_value=np.zeros(4000, dtype=np.float32)):
+            result = service.transcribe_detailed(make_wav())
+        self.assertEqual((result["language"], result["language_source"]), ("en", "detected"))
+
+    def test_borderline_english_score_keeps_the_previous_language(self):
+        service = WhisperSTT()
+        service._model = fake_model(["x"])
+        service._detector = fake_model([], [("en", 0.35)])  # threshold 0.3, margin 0.1
+
+        with patch("whisper_stt_service._vad_speech", return_value=DECODED_AUDIO):
+            result = service.transcribe_detailed(make_wav(), fallback_language="si")
+            self.assertEqual((result["language"], result["language_source"]), ("si", "previous"))
+            # A clear English score switches even after a Sinhala turn.
+            service._detector = fake_model([], [("en", 0.8)])
+            result = service.transcribe_detailed(make_wav(), fallback_language="si")
+            self.assertEqual((result["language"], result["language_source"]), ("en", "detected"))
+
+    def test_fallback_outside_the_auto_languages_is_ignored(self):
+        service = WhisperSTT()
+        service._model = fake_model(["x"], [("si", 0.9), ("en", 0.01)])
+        with patch("whisper_stt_service._vad_speech", return_value=np.zeros(4000, dtype=np.float32)):
+            result = service.transcribe_detailed(make_wav(), fallback_language="fr-FR")
+        self.assertEqual((result["language"], result["language_source"]), ("si", "detected"))
+
     def test_missing_detector_falls_back_to_the_speech_model(self):
         service = WhisperSTT()
         self.assertIsNone(service._load_detector())

@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import os
 import unittest
 import wave
@@ -68,8 +69,8 @@ class GeminiServiceTests(unittest.TestCase):
             ),
         ]
         with (
-            patch("gemini_service.requests.post", side_effect=responses) as post,
-            patch("gemini_service.requests.delete") as delete,
+            patch("gemini_service._SESSION.post", side_effect=responses) as post,
+            patch("gemini_service._SESSION.delete") as delete,
             patch.dict(os.environ, {"GEMINI_TRANSCRIBE_MODEL": "gemini-3.5-transcribe"}),
         ):
             result = self.service.transcribe_audio(
@@ -110,8 +111,8 @@ class GeminiServiceTests(unittest.TestCase):
             ),
         ]
         with (
-            patch("gemini_service.requests.post", side_effect=responses) as post,
-            patch("gemini_service.requests.delete"),
+            patch("gemini_service._SESSION.post", side_effect=responses) as post,
+            patch("gemini_service._SESSION.delete"),
         ):
             result = self.service.transcribe_audio(
                 api_key="test-key",
@@ -136,7 +137,7 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertEqual(detect_transcript_language("මට පැකේජ් එකක් ඕනේ"), "si-LK")
 
     def test_invalid_audio_is_rejected_before_upload(self):
-        with patch("gemini_service.requests.post") as post:
+        with patch("gemini_service._SESSION.post") as post:
             with self.assertRaisesRegex(ValueError, "valid WAV"):
                 self.service.transcribe_audio(
                     api_key="test-key",
@@ -176,7 +177,7 @@ class GeminiServiceTests(unittest.TestCase):
             }
         )
         with (
-            patch("gemini_service.requests.post", return_value=response) as post,
+            patch("gemini_service._SESSION.post", return_value=response) as post,
             patch.dict(
                 os.environ,
                 # Single-voice mode is the remaining way Sinhala reaches Gemini.
@@ -202,7 +203,7 @@ class GeminiServiceTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=audio) as piper_synthesize,
-            patch("gemini_service.requests.post") as post,
+            patch("gemini_service._SESSION.post") as post,
         ):
             result_audio, mime_type = self.service.synthesize_speech(
                 api_key="",
@@ -218,7 +219,7 @@ class GeminiServiceTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "piper"}),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=audio) as piper_synthesize,
-            patch("gemini_service.requests.post") as post,
+            patch("gemini_service._SESSION.post") as post,
         ):
             result_audio, mime_type = self.service.synthesize_speech(
                 api_key="",
@@ -262,7 +263,7 @@ class GeminiServiceTests(unittest.TestCase):
             headers={"Retry-After": "3"},
         )
         with (
-            patch("gemini_service.requests.post", return_value=failure),
+            patch("gemini_service._SESSION.post", return_value=failure),
             patch.dict(os.environ, {"ENGLISH_TTS_PROVIDER": "gemini"}),
         ):
             with self.assertRaisesRegex(RuntimeError, "provider details") as error:
@@ -287,8 +288,8 @@ class GeminiServiceTests(unittest.TestCase):
             limited,
         ]
         with (
-            patch("gemini_service.requests.post", side_effect=responses) as post,
-            patch("gemini_service.requests.delete"),
+            patch("gemini_service._SESSION.post", side_effect=responses) as post,
+            patch("gemini_service._SESSION.delete"),
         ):
             with self.assertRaises(RuntimeError) as error:
                 self.service.transcribe_audio(
@@ -308,7 +309,7 @@ class GeminiServiceTests(unittest.TestCase):
     def test_synthesis_timeout_is_not_silently_fallbacked(self):
         with (
             patch(
-                "gemini_service.requests.post",
+                "gemini_service._SESSION.post",
                 side_effect=requests.Timeout("provider timeout"),
             ),
             patch.dict(os.environ, {"ENGLISH_TTS_PROVIDER": "gemini"}),
@@ -329,7 +330,7 @@ class GeminiServiceTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch("gemini_service.piper_english_tts.synthesize", return_value=audio) as piper_synthesize,
-            patch("gemini_service.requests.post") as post,
+            patch("gemini_service._SESSION.post") as post,
         ):
             result_audio, mime_type = self.service.synthesize_speech(
                 api_key="",
@@ -362,7 +363,7 @@ class GeminiServiceTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
             patch("gemini_service.azure_speech_tts.synthesize", return_value=audio) as azure_synthesize,
             patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
-            patch("gemini_service.requests.post") as post,
+            patch("gemini_service._SESSION.post") as post,
         ):
             self.assertEqual(select_tts_provider("ආයුබෝවන්"), "azure")
             result = self.service.synthesize_speech(api_key="", text="ආයුබෝවන්")
@@ -382,7 +383,7 @@ class GeminiServiceTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
             patch("gemini_service.azure_speech_tts.synthesize", side_effect=RuntimeError("down")),
             patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
-            patch("gemini_service.requests.post", return_value=response) as post,
+            patch("gemini_service._SESSION.post", return_value=response) as post,
         ):
             self.service.synthesize_speech(api_key="test-key", text="ආයුබෝවන්")
 
@@ -416,6 +417,113 @@ class GeminiServiceTests(unittest.TestCase):
         piper_synthesize.assert_called_once()
 
 
+    def test_gemini_speech_defaults_to_3_8_flash_with_a_friendly_style_note(self):
+        audio = make_wav()
+        response = api_response(
+            {"output_audio": {"data": base64.b64encode(audio).decode("ascii"), "mime_type": "audio/wav"}}
+        )
+        env = {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "gemini", "ENGLISH_TTS_PROVIDER": "gemini"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("gemini_service._SESSION.post", return_value=response) as post,
+        ):
+            self.service.synthesize_speech(api_key="test-key", text="ඔයාගේ account එක <b>online</b> check කරන්න පුළුවන්.")
+            self.service.synthesize_speech(api_key="test-key", text="Sure, I can help with that.")
+
+        for call in post.call_args_list:
+            body = call.kwargs["json"]
+            self.assertEqual(body["model"], "gemini-3.8-flash-tts")
+            self.assertEqual(body["generation_config"]["speech_config"], [{"voice": "Charon"}])
+            part = body["input"][0]["content"][0]
+            self.assertEqual(part["annotations"][0]["type"], "speech_metadata")
+            self.assertIn("friendly", part["annotations"][0]["style"])
+            self.assertNotIn("<", part["text"])
+        self.assertEqual(post.call_count, 2)
+
+    def test_style_note_can_be_turned_off_and_is_dropped_when_rejected(self):
+        audio = make_wav()
+        ok = api_response({"output_audio": {"data": base64.b64encode(audio).decode("ascii"), "mime_type": "audio/wav"}})
+        rejected = api_response({"error": {"message": "Unknown field annotations"}}, status_code=400)
+        env = {"ENGLISH_TTS_PROVIDER": "gemini"}
+        with patch.dict(os.environ, {**env, "GEMINI_TTS_STYLE": "none"}, clear=True), patch(
+            "gemini_service._SESSION.post", return_value=ok
+        ) as post:
+            self.service.synthesize_speech(api_key="test-key", text="Hello there.")
+        self.assertNotIn("annotations", post.call_args.kwargs["json"]["input"][0]["content"][0])
+
+        with patch.dict(os.environ, env, clear=True), patch(
+            "gemini_service._SESSION.post", side_effect=[rejected, ok]
+        ) as post:
+            result, _mime = self.service.synthesize_speech(api_key="test-key", text="Hello there.")
+        self.assertTrue(result.startswith(b"RIFF"))
+        self.assertIn("annotations", post.call_args_list[0].kwargs["json"]["input"][0]["content"][0])
+        self.assertNotIn("annotations", post.call_args_list[1].kwargs["json"]["input"][0]["content"][0])
+
+    def test_gemini_sinhala_falls_back_to_the_male_voice_server_when_configured(self):
+        env = {"TTS_PROVIDER": "auto", "SINHALA_TTS_ENGINE": "gemini", "SINHALA_TTS_URL": "http://voice:5005/tts"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("gemini_service.http_sinhala_tts.synthesize", return_value=b"wav") as server,
+            patch("gemini_service.piper_sinhala_tts.synthesize") as piper,
+        ):
+            self.assertEqual(select_tts_provider("ආයුබෝවන්"), "gemini")
+            self.assertEqual(local_speech_fallback("ආයුබෝවන්"), b"wav")
+        server.assert_called_once()
+        piper.assert_not_called()
+
+    @staticmethod
+    def _stream_response(events, *, status_code=200):
+        response = api_response({"error": {"message": "refused"}} if status_code >= 400 else {}, status_code=status_code)
+        lines = []
+        for event in events:
+            lines += [b"event: step.delta", b"data: " + json.dumps(event).encode("utf-8"), b""]
+        response.iter_lines.return_value = iter(lines)
+        return response
+
+    def test_streamed_speech_yields_pcm_as_it_arrives(self):
+        pcm_a, pcm_b = b"\x01\x00\x02\x00", b"\x03\x00"
+        response = self._stream_response(
+            [
+                {"event_type": "interaction.start"},
+                {"event_type": "step.delta", "delta": {"type": "audio", "data": base64.b64encode(pcm_a).decode()}},
+                {"event_type": "step.delta", "delta": {"type": "text", "text": "ignored"}},
+                {"event_type": "step.delta", "delta": {"type": "audio", "data": base64.b64encode(pcm_b).decode()}},
+            ]
+        )
+        with patch.dict(os.environ, {}, clear=True), patch("gemini_service._SESSION.post", return_value=response) as post:
+            chunks = list(self.service.stream_speech(api_key="test-key", text="ඔයාට <b>help</b> කරන්න පුළුවන් 😊"))
+
+        self.assertEqual(chunks, [pcm_a, pcm_b])
+        body = post.call_args.kwargs["json"]
+        self.assertTrue(post.call_args.kwargs["stream"])
+        self.assertTrue(body["stream"])
+        self.assertEqual(body["model"], "gemini-3.8-flash-tts")
+        self.assertEqual(body["response_format"]["mime_type"], "audio/l16")
+        self.assertEqual(body["response_format"]["sample_rate"], gemini_service.STREAM_SAMPLE_RATE)
+        part = body["input"][0]["content"][0]
+        self.assertNotIn("<", part["text"])
+        self.assertNotIn("😊", part["text"])
+        self.assertIn("friendly", part["annotations"][0]["style"])
+        response.close.assert_called()
+
+    def test_streamed_speech_strips_a_wav_header_and_reports_errors(self):
+        wav = make_wav()
+        response = self._stream_response(
+            [{"event_type": "step.delta", "delta": {"type": "audio", "data": base64.b64encode(wav).decode()}}]
+        )
+        with patch.dict(os.environ, {}, clear=True), patch("gemini_service._SESSION.post", return_value=response):
+            chunks = list(self.service.stream_speech(api_key="test-key", text="Hello there."))
+        self.assertEqual(b"".join(chunks), wav[44:])
+
+        refused = self._stream_response([], status_code=429)
+        with patch.dict(os.environ, {}, clear=True), patch("gemini_service._SESSION.post", return_value=refused):
+            with self.assertRaises(gemini_service.GeminiAPIError) as error:
+                self.service.stream_speech(api_key="test-key", text="Hello there.")
+        self.assertEqual(error.exception.status_code, 429)
+
+        with self.assertRaises(ValueError):
+            self.service.stream_speech(api_key="test-key", text="😊")
+
     def test_single_voice_mode_sends_sinhala_to_male_gemini_voice(self):
         audio = make_wav()
         response = api_response(
@@ -424,7 +532,7 @@ class GeminiServiceTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TTS_PROVIDER": "gemini"}, clear=True),
             patch("gemini_service.piper_sinhala_tts.synthesize") as piper_synthesize,
-            patch("gemini_service.requests.post", return_value=response) as post,
+            patch("gemini_service._SESSION.post", return_value=response) as post,
         ):
             self.service.synthesize_speech(api_key="test-key", text="ආයුබෝවන්")
 

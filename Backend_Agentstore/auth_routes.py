@@ -40,7 +40,9 @@ from database_tool_service import database_tool_service
 from tool_audit_service import tool_audit_service
 from model_router import model_router
 from openai_service import openai_service
+from voice_stream import strip_emoji
 from gemini_service import (
+    STREAM_SAMPLE_RATE,
     GeminiAPIError,
     MAX_AUDIO_BYTES,
     detect_transcript_language,
@@ -315,6 +317,34 @@ def _tts_failure_response(provider: str, exc: Exception):
         print(f"ERROR Piper speech synthesis failed: {exc}", flush=True)
         return _json_error(502, "speech_synthesis_failed", "Local speech generation failed. Please try again.")
     return _json_error(502, "speech_synthesis_failed", "Gemini could not generate speech. Please try again.")
+
+
+def _voice_reply_language(
+    selected: str,
+    transcript: str,
+    whisper_language: str | None = None,
+    language_source: str | None = None,
+    previous: str | None = None,
+) -> str | None:
+    """The language ("en" or "si") the agent should answer a spoken turn in.
+
+    A language picked on the voice screen always wins. In Auto mode the transcript's script
+    decides: any Sinhala letters (Sinhala, or Sinhala mixed with English words) -> Sinhala;
+    English letters only -> English. A clip too short or unclear to judge keeps the previous
+    turn's language, so "ok" does not switch a Sinhala conversation to English.
+    """
+    if selected in {"en", "si"}:
+        return selected
+    if language_source == "previous" and previous in {"en", "si"}:
+        return previous
+    text = transcript or ""
+    if any("\u0d80" <= char <= "\u0dff" for char in text):
+        return "si"
+    if any(("a" <= char.lower() <= "z") for char in text) and not any("\u0b80" <= char <= "\u0bff" for char in text):
+        return "en"
+    if whisper_language in {"en", "si"}:
+        return whisper_language
+    return previous if previous in {"en", "si"} else None
 
 
 def _speech_response(audio_bytes: bytes, mime_type: str, provider: str):
@@ -5050,13 +5080,19 @@ def register_auth_routes(app, mail) -> None:
         if len(audio_bytes) > MAX_AUDIO_BYTES:
             return _json_error(413, "audio_too_large", "The audio recording exceeds the 5 MB limit.")
 
+        # Auto mode: the language of the previous turn, kept for clips too short to judge.
+        previous_language = (request.form.get("previous_language") or "").strip().lower()
+        previous_language = previous_language if previous_language in {"en", "si"} else None
+
         if use_whisper:
             try:
                 stt_started = time.perf_counter()
-                transcript = whisper_stt.transcribe(
+                result = whisper_stt.transcribe_detailed(
                     audio_bytes,
                     language_code=language_choices[selected_language],
+                    fallback_language=previous_language,
                 )
+                transcript = result.get("text") or ""
                 print(f"TIMING stt {selected_language}: {time.perf_counter() - stt_started:.2f}s", flush=True)
             except ValueError as exc:
                 return _json_error(422, "speech_not_recognized", str(exc))
@@ -5068,10 +5104,24 @@ def register_auth_routes(app, mail) -> None:
                     "Local speech recognition is unavailable. Please try again.",
                 )
             detected_language = language_choices[selected_language] or detect_transcript_language(transcript)
+            reply_language = _voice_reply_language(
+                selected_language,
+                transcript,
+                whisper_language=result.get("language"),
+                language_source=result.get("language_source"),
+                previous=previous_language,
+            )
+            print(
+                f"INFO Voice turn language: heard={result.get('language')} "
+                f"({result.get('language_source')}) -> reply in {reply_language}",
+                flush=True,
+            )
             return jsonify(
                 {
                     "text": transcript,
                     "language": detected_language,
+                    "reply_language": reply_language,
+                    "language_source": result.get("language_source"),
                     "confidence": None,
                     "low_confidence": True,
                 }
@@ -5107,6 +5157,8 @@ def register_auth_routes(app, mail) -> None:
             {
                 "text": transcript,
                 "language": detected_language,
+                "reply_language": _voice_reply_language(selected_language, transcript, previous=previous_language),
+                "language_source": "chosen" if language_choices[selected_language] else "detected",
                 "confidence": None,
                 "low_confidence": True,
             }
@@ -5148,6 +5200,7 @@ def register_auth_routes(app, mail) -> None:
         print(f"INFO Voice TTS selected provider={provider} language={language}", flush=True)
         # One voice for every language so the agent never changes voice mid-conversation.
         voice = os.getenv("GEMINI_TTS_VOICE", "").strip() or None
+        tts_started = time.perf_counter()
         try:
             audio_bytes, mime_type = gemini_service.synthesize_speech(
                 api_key=os.getenv("GEMINI_API_KEY", "").strip(),
@@ -5165,7 +5218,77 @@ def register_auth_routes(app, mail) -> None:
                     return fallback
             return _tts_failure_response(provider, exc)
 
+        print(f"TIMING tts {provider} {language}: {time.perf_counter() - tts_started:.2f}s ({len(text)} chars)", flush=True)
         return _speech_response(audio_bytes, mime_type, provider)
+
+    @app.route("/api/auth/voice/tts-stream", methods=["POST"])
+    @require_auth(app)
+    def voice_text_to_speech_stream():
+        """Same as /voice/tts, but Gemini speech is sent while it is generated, as headerless 16-bit
+        mono PCM ("audio/l16"; rate in X-Audio-Sample-Rate), so playback starts with the first
+        piece. Local voices, and any Gemini failure before the first piece of audio, answer with
+        the usual whole WAV file instead, so the screen handles both.
+        """
+        data = request.get_json(silent=True) or {}
+        text_value = data.get("text")
+        text = text_value.strip() if isinstance(text_value, str) else ""
+        if not text:
+            return _json_error(400, "missing_text", "Text is required.")
+        whole_file_route = getattr(voice_text_to_speech, "__wrapped__", voice_text_to_speech)
+        spoken = strip_emoji(text).strip()
+        if (
+            select_tts_provider(spoken) != "gemini"
+            or not gemini_service.is_configured()
+            or not any(char.isalnum() for char in spoken)
+        ):
+            return whole_file_route()
+
+        started = time.perf_counter()
+        failure: Exception | None = None
+        try:
+            chunks = gemini_service.stream_speech(
+                api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+                text=spoken,
+                voice=os.getenv("GEMINI_TTS_VOICE", "").strip() or None,
+            )
+            first = next(chunks)
+        except StopIteration:
+            failure = RuntimeError("Gemini streamed no audio.")
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            failure = exc
+        if failure is not None:
+            reason = f"status {failure.status_code}" if isinstance(failure, GeminiAPIError) else type(failure).__name__
+            print(f"WARN Gemini speech stream unavailable ({reason}: {failure})", flush=True)
+            fallback = _local_speech_fallback_response(text, reason)
+            if fallback is not None:
+                return fallback
+            return _tts_failure_response("gemini", failure)
+        print(f"TIMING tts-stream first audio: {time.perf_counter() - started:.2f}s ({len(text)} chars)", flush=True)
+
+        def generate():
+            sent = len(first)
+            try:
+                yield first
+                for chunk in chunks:
+                    sent += len(chunk)
+                    yield chunk
+            except GeneratorExit:
+                raise  # the person interrupted; stop asking Gemini for more
+            except Exception as exc:  # Keep what was already spoken; the sentence just ends early.
+                print(f"WARN Gemini speech stream ended early: {type(exc).__name__}: {exc}", flush=True)
+            finally:
+                close = getattr(chunks, "close", None)
+                if close is not None:
+                    close()  # closes the connection to Gemini
+                seconds = sent / 2 / STREAM_SAMPLE_RATE
+                print(f"TIMING tts-stream total: {time.perf_counter() - started:.2f}s for {seconds:.1f}s of audio", flush=True)
+
+        response = Response(generate(), content_type=f"audio/l16; rate={STREAM_SAMPLE_RATE}; channels=1")
+        response.headers["X-Speech-Provider"] = "gemini"
+        response.headers["X-Audio-Sample-Rate"] = str(STREAM_SAMPLE_RATE)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Accel-Buffering"] = "no"
+        return response
 
     @app.route("/api/auth/agent-configurations/<int:agent_id>/form-submissions", methods=["POST"])
     @app.route("/api/auth/custom-agents/<int:agent_id>/form-submissions", methods=["POST"])

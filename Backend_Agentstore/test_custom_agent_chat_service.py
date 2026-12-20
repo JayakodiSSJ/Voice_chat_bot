@@ -65,6 +65,29 @@ class CustomAgentChatServiceTests(unittest.TestCase):
         self.assertIn("Do not include higher-priced or unrelated plans", instructions)
         self.assertNotIn("Use bullet points", instructions)
 
+    def test_voice_replies_are_friendly_and_informal_in_both_languages(self):
+        def instructions(language):
+            return self.service.build_answer_request(
+                agent_name="Support Agent",
+                question="question",
+                history=[],
+                context_blocks=[],
+                response_mode="voice",
+                language=language,
+            )["instructions"]
+
+        sinhala = instructions("si")
+        self.assertIn("ඔයා, never ඔබ", sinhala)
+        self.assertIn("Keep in English any word people normally say in English", sinhala)
+        self.assertIn("Singlish", sinhala)
+        english = instructions("en")
+        self.assertIn("casual, natural spoken English", english)
+        self.assertIn("Never sound stiff or formal", english)
+        auto = instructions(None)
+        self.assertIn("Sinhala, Singlish or Sinhala-English mixed question -> friendly spoken Sinhala", auto)
+        for text in (sinhala, english, auto):
+            self.assertIn("Being friendly never changes the facts", text)
+
     @patch("custom_agent_chat_service.openai_service.call_text", return_value="හරි, මම උදව් කරන්නම්.")
     def test_sinhala_unicode_and_singlish_use_sinhala_unicode_response_guidance(self, call_text):
         questions = (

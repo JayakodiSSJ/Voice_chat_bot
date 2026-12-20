@@ -175,7 +175,8 @@ Common backend environment variables include:
 | `OPENAI_EMBEDDING_MODEL` | Knowledge-base embedding model | `text-embedding-3-small` |
 | `GEMINI_API_KEY` | Server-side Gemini Developer API key for STT and TTS | Required for voice features |
 | `GEMINI_TRANSCRIBE_MODEL` | Gemini speech transcription model | `gemini-3.5-transcribe` |
-| `GEMINI_TTS_MODEL` | Gemini TTS model for English and code-mixed responses | `gemini-3.8-flash-lite-tts` |
+| `GEMINI_TTS_MODEL` | Gemini TTS model (`gemini-3.8-flash-lite-tts` is faster) | `gemini-3.8-flash-tts` |
+| `GEMINI_TTS_STYLE` | Delivery note sent with every Gemini speech request; `none` turns it off | warm, friendly and relaxed |
 | `TTS_PROVIDER` | `auto`: local Piper for Sinhala-only and English-only text, Gemini for mixed and Tamil text; `gemini`: every reply uses one Gemini voice (slow, and the free tier allows 10 requests a day) | `auto` |
 | `GEMINI_TTS_VOICE` | Gemini prebuilt voice for every language Gemini speaks | `Charon` (male) |
 | `PIPER_SINHALA_MODEL_PATH` | Local Piper Sinhala ONNX voice path | `/app/models/piper-sinhala.onnx` (`intellisr/sinhala-tts-piper-v1`, male) |
@@ -191,6 +192,8 @@ Common backend environment variables include:
 | `WHISPER_COMPUTE_TYPE` | faster-whisper CPU precision | `int8` |
 | `WHISPER_LID_MODEL_PATH` | Stock Whisper model that decides whether Auto-mode speech is English (the Sinhala model mistakes English for Sinhala) | `/app/models/whisper-lid` |
 | `WHISPER_ENGLISH_THRESHOLD` | English probability (from that model) at or above which Auto mode transcribes as English | `0.3` |
+| `WHISPER_ENGLISH_MARGIN` | Auto mode keeps the previous turn's language when the English score is within this distance of the threshold | `0.1` |
+| `WHISPER_MIN_DETECT_SECONDS` | Auto mode keeps the previous turn's language for clips with less speech than this ("ok", "හරි") | `0.8` |
 | `WHISPER_AUTO_LANGUAGES` | Languages the voice screen's Auto mode may detect (comma-separated Whisper codes) | `si,en` |
 | `KB_TRANSLATE_QUERIES` | Also search the knowledge base with an English translation of Sinhala/Tamil questions (one extra small OpenAI call). Sinhala questions scored ~0.17 against English chunks, ~0.40 once translated | `true` |
 | `KB_QUERY_TRANSLATION_MODEL` | Model used for that translation | `gpt-4o-mini` |
@@ -206,7 +209,7 @@ Common backend environment variables include:
 | `KB_INGESTION_STALE_MINUTES` | A source that already has a pending/running ingestion job younger than this is not ingested again in parallel; the existing job is returned | `30` |
 | `GEMINI_UPLOAD_TIMEOUT_SECONDS` | Gemini audio upload timeout | `30` |
 | `GEMINI_STT_TIMEOUT_SECONDS` | Gemini speech recognition timeout | `90` |
-| `GEMINI_TTS_TIMEOUT_SECONDS` | Gemini speech synthesis timeout | `90` |
+| `GEMINI_TTS_TIMEOUT_SECONDS` | Gemini speech synthesis timeout (after it, the local voice speaks instead) | `30` |
 | `AUTH_SECRET_KEY` | Token signing and sensitive-value encryption | Required |
 | `FRONTEND_URL` | Primary allowed frontend origin | `http://localhost:3000` |
 | `CORS_ALLOWED_ORIGINS` | Additional comma-separated trusted origins | None |
@@ -215,6 +218,47 @@ Common backend environment variables include:
 | `WAHA_BASE_URL` | Private WAHA service origin | Optional |
 
 The frontend uses `REACT_APP_API_URL` when provided and otherwise sends requests to the same-origin `/api` path.
+
+### Automatic language and the Gemini voice
+
+The voice screen starts on **Auto**: every spoken turn is checked for English or Sinhala and the
+agent answers in the same language. Sinhala mixed with English (Singlish) counts as Sinhala, and the
+reply is friendly spoken Sinhala that keeps in English the words Sri Lankans normally say in English.
+A clip with under 0.8 s of speech, or an unclear English score, keeps the previous turn's language.
+The **GB** and **LK** buttons still lock the conversation to one language.
+
+Replies are spoken by one male Gemini 3.8 voice in both languages with these settings in
+`Backend_Agentstore/.env`:
+
+```dotenv
+TTS_PROVIDER=auto
+ENGLISH_TTS_PROVIDER=gemini
+SINHALA_TTS_ENGINE=gemini
+GEMINI_TTS_MODEL=gemini-3.8-flash-tts
+GEMINI_TTS_VOICE=Charon
+```
+
+Keep `TTS_PROVIDER=auto`: when Gemini fails, times out or reaches its quota, English falls back to the
+local male Piper voice and Sinhala to the male voice server at `SINHALA_TTS_URL` (or local Piper).
+Every spoken sentence is one Gemini request, so check the project's limits in AI Studio. For a male
+voice with a Sri Lankan accent, run `python voice_tools/create_gemini_voice.py` once from
+`Backend_Agentstore`, listen to the saved sample, and set `GEMINI_TTS_VOICE` to the printed `voice_...` id.
+
+### Voice latency
+
+- **Streamed speech:** the voice screen asks `/api/auth/voice/tts-stream` for each sentence. Gemini
+  speech is passed on while it is generated (16-bit PCM, 24 kHz) and played through Web Audio, so
+  a sentence starts playing with its first piece. Local voices, and any Gemini failure before the
+  first piece, answer with a normal WAV file instead.
+- **Short first sentence:** the first spoken piece may end at a comma after 40 characters, so the
+  first speech request is short.
+- **One connection to Gemini:** speech and transcription requests reuse a shared connection pool.
+- **Threaded workers:** Gunicorn runs 2 workers with 8 threads each (`-k gthread`), so a turn's
+  answer stream and look-ahead speech requests no longer queue behind each other.
+- **Speed settings in `.env`:** `GEMINI_TTS_MODEL=gemini-3.8-flash-lite-tts` (faster speech; compare
+  by ear) and `WHISPER_BEAM_SIZE` (Sinhala recognition beam; lower is faster on CPU, check accuracy).
+- **Where the time goes:** the backend log prints `TIMING stt`, `TIMING chat first sentence`,
+  `TIMING tts-stream first audio` and `TIMING tts-stream total` for every turn.
 
 ### Voice assistant setup and manual checks
 

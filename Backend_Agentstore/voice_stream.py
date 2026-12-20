@@ -46,7 +46,9 @@ class SentenceStreamer:
       when the model opens with a long sentence.
     """
 
-    def __init__(self, *, min_chars: int = 15, max_chars: int = 280, first_soft_chars: int = 70) -> None:
+    # The first chunk is kept short (it may end at a comma after 40 characters) because the screen
+    # waits for its speech before saying anything; later chunks are synthesized while earlier ones play.
+    def __init__(self, *, min_chars: int = 15, max_chars: int = 280, first_soft_chars: int = 40) -> None:
         self.min_chars = min_chars
         self.max_chars = max_chars
         self.first_soft_chars = first_soft_chars

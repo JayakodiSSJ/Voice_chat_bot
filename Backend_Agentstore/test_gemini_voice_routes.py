@@ -74,6 +74,9 @@ class GeminiVoiceRouteTests(unittest.TestCase):
             {
                 "text": transcript,
                 "language": "mixed",
+                # Sinhala mixed with English words is answered in Sinhala.
+                "reply_language": "si",
+                "language_source": "detected",
                 "confidence": None,
                 "low_confidence": True,
             },
@@ -116,7 +119,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
             ) as piper_synthesize,
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
         ):
             response = self.client.post(
                 "/api/auth/voice/tts",
@@ -141,7 +144,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
                 "gemini_service.piper_sinhala_tts.synthesize",
                 return_value=wav,
             ) as piper_synthesize,
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
             redirect_stdout(output),
         ):
             response = self.client.post(
@@ -207,7 +210,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch("gemini_service.piper_english_tts.synthesize", return_value=wav) as piper_synthesize,
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
         ):
             response = self.client.post("/api/auth/voice/tts", json={"text": "1500."})
 
@@ -220,7 +223,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         wav = make_wav()
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav) as piper_synthesize,
         ):
             response = self.client.post("/api/auth/voice/tts", json={"text": "ඔබේ router එක restart කරන්න."})
@@ -282,7 +285,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch("gemini_service.piper_sinhala_tts.synthesize", return_value=wav),
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
         ):
             response = self.client.post("/api/auth/voice/tts", json={"text": "මට superfast එකක් ඕනේ."})
 
@@ -332,9 +335,10 @@ class GeminiVoiceRouteTests(unittest.TestCase):
 
     def test_stt_uses_local_whisper_by_default_and_keeps_contract(self):
         transcript = "මට Fiber package එකක් ඕනේ."
+        result = {"text": transcript, "language": "si", "english_probability": None, "language_source": "chosen"}
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(auth_routes.whisper_stt, "transcribe", return_value=transcript) as transcribe,
+            patch.object(auth_routes.whisper_stt, "transcribe_detailed", return_value=result) as transcribe,
             patch.object(auth_routes.gemini_service, "transcribe_audio") as gemini_transcribe,
         ):
             response = self.client.post(
@@ -352,19 +356,70 @@ class GeminiVoiceRouteTests(unittest.TestCase):
             {
                 "text": transcript,
                 "language": "si-LK",
+                "reply_language": "si",
+                "language_source": "chosen",
                 "confidence": None,
                 "low_confidence": True,
             },
         )
         self.assertEqual(transcribe.call_args.kwargs["language_code"], "si-LK")
+        self.assertIsNone(transcribe.call_args.kwargs["fallback_language"])
         gemini_transcribe.assert_not_called()
+
+    def _auto_stt(self, result, previous_language=None):
+        data = {"language": "auto", "audio": (io.BytesIO(make_wav()), "voice.wav", "audio/wav")}
+        if previous_language:
+            data["previous_language"] = previous_language
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(auth_routes.whisper_stt, "transcribe_detailed", return_value=result) as transcribe,
+        ):
+            response = self.client.post("/api/auth/voice/stt", data=data, content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 200)
+        return response.get_json(), transcribe
+
+    def test_auto_mode_answers_in_the_language_that_was_spoken(self):
+        body, transcribe = self._auto_stt(
+            {"text": "What packages do you have?", "language": "en", "english_probability": 0.9, "language_source": "detected"}
+        )
+        self.assertEqual(body["reply_language"], "en")
+        self.assertEqual(body["language"], "en-US")
+        self.assertIsNone(transcribe.call_args.kwargs["language_code"])
+
+        body, _ = self._auto_stt(
+            {"text": "මට අලුත් package එකක් ඕනෙ", "language": "si", "english_probability": 0.02, "language_source": "detected"},
+            previous_language="en",
+        )
+        self.assertEqual(body["reply_language"], "si")
+
+    def test_auto_mode_short_clip_keeps_the_previous_language(self):
+        body, transcribe = self._auto_stt(
+            {"text": "ok", "language": "si", "english_probability": None, "language_source": "previous"},
+            previous_language="si",
+        )
+        self.assertEqual(transcribe.call_args.kwargs["fallback_language"], "si")
+        self.assertEqual(body["reply_language"], "si")
+        self.assertEqual(body["language_source"], "previous")
+
+    def test_auto_mode_english_text_from_the_sinhala_model_is_answered_in_english(self):
+        body, _ = self._auto_stt(
+            {"text": "Can you hear me?", "language": "si", "english_probability": 0.2, "language_source": "detected"}
+        )
+        self.assertEqual(body["reply_language"], "en")
+
+    def test_unknown_previous_language_is_ignored(self):
+        _body, transcribe = self._auto_stt(
+            {"text": "hello", "language": "en", "english_probability": 0.9, "language_source": "detected"},
+            previous_language="fr",
+        )
+        self.assertIsNone(transcribe.call_args.kwargs["fallback_language"])
 
     def test_stt_whisper_failure_returns_controlled_error(self):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(
                 auth_routes.whisper_stt,
-                "transcribe",
+                "transcribe_detailed",
                 side_effect=RuntimeError("The local Whisper speech recognition model is not installed."),
             ),
         ):
@@ -382,7 +437,7 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch("gemini_service.piper_english_tts.synthesize", return_value=wav) as piper_synthesize,
-            patch("gemini_service.requests.post") as gemini_request,
+            patch("gemini_service._SESSION.post") as gemini_request,
         ):
             response = self.client.post("/api/auth/voice/tts", json={"text": "Hello, how can I help?"})
 
@@ -406,6 +461,52 @@ class GeminiVoiceRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.get_json()["error"], "speech_synthesis_failed")
         self.assertNotIn("Gemini", response.get_json()["message"])
+
+    def test_tts_stream_sends_gemini_pcm_while_it_is_generated(self):
+        env = {"GEMINI_API_KEY": "test-key", "ENGLISH_TTS_PROVIDER": "gemini"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(auth_routes.gemini_service, "stream_speech", return_value=iter([b"\x01\x00", b"\x02\x00"])) as stream,
+        ):
+            response = self.client.post("/api/auth/voice/tts-stream", json={"text": "Sure, happy to help!"})
+            body = response.get_data()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.content_type.startswith("audio/l16"))
+        self.assertEqual(response.headers["X-Speech-Provider"], "gemini")
+        self.assertEqual(response.headers["X-Audio-Sample-Rate"], "24000")
+        self.assertEqual(body, b"\x01\x00\x02\x00")
+        self.assertEqual(stream.call_args.kwargs["text"], "Sure, happy to help!")
+
+    def test_tts_stream_uses_the_whole_file_route_for_local_voices(self):
+        wav = make_wav()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("gemini_service.piper_english_tts.synthesize", return_value=wav),
+            patch.object(auth_routes.gemini_service, "stream_speech") as stream,
+        ):
+            response = self.client.post("/api/auth/voice/tts-stream", json={"text": "Hello, how can I help?"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "audio/wav")
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        stream.assert_not_called()
+
+    def test_tts_stream_falls_back_to_the_local_voice_when_gemini_refuses(self):
+        wav = make_wav()
+        env = {"GEMINI_API_KEY": "test-key", "ENGLISH_TTS_PROVIDER": "gemini", "TTS_PROVIDER": "auto"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(
+                auth_routes.gemini_service,
+                "stream_speech",
+                side_effect=GeminiAPIError("quota", status_code=429),
+            ),
+            patch("gemini_service.piper_english_tts.synthesize", return_value=wav),
+        ):
+            response = self.client.post("/api/auth/voice/tts-stream", json={"text": "Hello there."})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Speech-Provider"], "piper")
+        self.assertEqual(response.data, wav)
 
     def test_voice_endpoints_remain_authenticated(self):
         app = Flask("auth_required_voice_routes")

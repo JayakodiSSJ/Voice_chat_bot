@@ -3,14 +3,17 @@ from __future__ import annotations
 import base64
 import binascii
 import io
+import json
 import os
 import random
 import re
 import time
 import wave
+from typing import Iterator
 
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
 
 from azure_speech_tts_service import azure_speech_tts
 from http_sinhala_tts_service import http_sinhala_tts
@@ -21,14 +24,26 @@ from piper_tts_service import piper_english_tts, piper_sinhala_tts
 load_dotenv()
 
 TRANSCRIBE_MODEL_DEFAULT = "gemini-3.5-transcribe"
-TTS_MODEL_DEFAULT = "gemini-3.8-flash-lite-tts"
-TTS_VOICE_DEFAULT = "Charon"  # male Gemini prebuilt voice
+# Gemini 3.8 Flash TTS: the fuller-quality 3.8 speech model (gemini-3.8-flash-lite-tts is faster).
+TTS_MODEL_DEFAULT = "gemini-3.8-flash-tts"
+TTS_VOICE_DEFAULT = "Charon"  # male Gemini prebuilt voice; a designed voice id (voice_...) also works
+# How the voice delivers every reply (GEMINI_TTS_STYLE; "none" turns it off). Gemini reads the text
+# itself word for word, so delivery goes in a separate speech_metadata "style" note. Accent belongs
+# to the voice, not the style: create a Sri Lankan male voice with voice_tools/create_gemini_voice.py.
+TTS_STYLE_DEFAULT = "warm, friendly and relaxed, like a helpful friend chatting, at a natural conversational pace"
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_AUDIO_DURATION_SECONDS = 30
 CUSTOM_VOCABULARY = ("SLT-MOBITEL", "Fiber", "Wi-Fi", "GB", "Mbps", "4G", "5G")
 
 GENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GENAI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+# Streamed speech: headerless 16-bit mono PCM ("audio/l16") at this rate.
+STREAM_SAMPLE_RATE = 24000
+
+# One shared connection pool: each spoken sentence is a Gemini request, and opening a new secure
+# connection for every one added a TLS handshake to each sentence.
+_SESSION = requests.Session()
+_SESSION.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=16))
 
 GENERIC_CONTENT_TYPES = {"", "application/octet-stream", "binary/octet-stream"}
 EXTENSION_MIME_TYPES = {
@@ -167,6 +182,14 @@ def normalize_sinhala_tts_text(text: str) -> str | None:
     return normalized_text
 
 
+def tts_style() -> str:
+    """Delivery note sent with every Gemini speech request, or "" for none."""
+    value = os.getenv("GEMINI_TTS_STYLE")
+    if value is None or not value.strip():
+        return TTS_STYLE_DEFAULT
+    return "" if value.strip().lower() in {"none", "off", "false"} else value.strip()
+
+
 def english_tts_provider() -> str:
     """Return the configured English TTS provider: local "piper" (default) or "gemini"."""
     provider = os.getenv("ENGLISH_TTS_PROVIDER", "").strip().lower()
@@ -268,8 +291,11 @@ def local_speech_fallback(text: str) -> bytes | None:
     if any("\u0b80" <= char <= "\u0bff" for char in text):
         return None
     if any("\u0d80" <= char <= "\u0dff" for char in text):
-        # With SINHALA_TTS_ENGINE=gemini there is no local voice, so fall back to local male Piper.
-        voice = sinhala_tts_voice() or piper_sinhala_tts
+        # With SINHALA_TTS_ENGINE=gemini there is no dedicated local voice. Use the natural male
+        # Sinhala voice server when it is configured (it falls back to Piper itself), else male Piper.
+        voice = sinhala_tts_voice()
+        if voice is None:
+            voice = http_sinhala_tts if http_sinhala_tts.is_configured() else piper_sinhala_tts
         return voice.synthesize(_replace_known_latin_terms(text))
     return piper_english_tts.synthesize(text)
 
@@ -309,6 +335,61 @@ def _decode_tts_audio(audio_data: str, mime_type: str | None) -> tuple[bytes, st
         return wav_buffer.getvalue(), "audio/wav"
 
     raise RuntimeError("Gemini returned an unsupported audio format.")
+
+
+def _speech_transcript(text: str) -> str:
+    """The words Gemini should say: no emoji, and no "<...>" (Gemini reads that as an audio tag)."""
+    return re.sub(r"[<>]", " ", strip_emoji(text or "")).strip()
+
+
+def _tts_request_body(model: str, transcript: str, voice: str, style: str, *, stream: bool = False) -> dict:
+    text_part = {"type": "text", "text": transcript}
+    if style:
+        text_part["annotations"] = [{"type": "speech_metadata", "style": style}]
+    body = {
+        "model": model,
+        "input": [{"type": "user_input", "content": [text_part]}],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": voice}]},
+    }
+    if stream:
+        body["stream"] = True
+        body["response_format"] = {"type": "audio", "mime_type": "audio/l16", "sample_rate": STREAM_SAMPLE_RATE}
+    return body
+
+
+def _iter_stream_audio(response) -> Iterator[bytes]:
+    """PCM bytes from a streamed Gemini speech response (server-sent "step.delta" audio events)."""
+    first = True
+    try:
+        for raw in response.iter_lines(decode_unicode=False):
+            line = (raw or b"").strip()
+            if line.startswith(b"data:"):
+                line = line[5:].strip()
+            if not line.startswith(b"{"):
+                continue
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(event.get("error"), dict):
+                raise GeminiAPIError(_api_error(event, "Gemini speech stream failed."), **_provider_error_fields(event))
+            delta = event.get("delta")
+            if not isinstance(delta, dict) or delta.get("type") != "audio" or not delta.get("data"):
+                continue
+            try:
+                chunk = base64.b64decode(delta["data"])
+            except (binascii.Error, ValueError) as exc:
+                raise RuntimeError("Gemini streamed audio in an invalid encoding.") from exc
+            if first and chunk[:4] == b"RIFF":
+                # A WAV header instead of raw PCM: skip it so the browser gets plain samples.
+                data_at = chunk.find(b"data")
+                chunk = chunk[data_at + 8:] if data_at >= 0 else chunk[44:]
+            first = False
+            if chunk:
+                yield chunk
+    finally:
+        response.close()
 
 
 def _interaction_error(response, data: dict) -> str | None:
@@ -374,7 +455,7 @@ def _post_interaction_with_retry(api_key: str, request_body: dict, *, timeout: i
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     for attempt in range(2):
         try:
-            response = requests.post(
+            response = _SESSION.post(
                 f"{GENAI_BASE_URL}/interactions",
                 headers=headers,
                 json=request_body,
@@ -424,7 +505,7 @@ class GeminiService:
         display_name = (filename or "voice-input")[:512]
         upload_timeout = _timeout_seconds("GEMINI_UPLOAD_TIMEOUT_SECONDS", 30)
 
-        upload_start = requests.post(
+        upload_start = _SESSION.post(
             GENAI_UPLOAD_URL,
             headers={
                 "x-goog-api-key": api_key,
@@ -449,7 +530,7 @@ class GeminiService:
         if not upload_url:
             raise RuntimeError("Gemini audio upload did not return an upload URL.")
 
-        uploaded = requests.post(
+        uploaded = _SESSION.post(
             upload_url,
             headers={
                 "Content-Length": str(len(audio_bytes)),
@@ -529,7 +610,7 @@ class GeminiService:
         finally:
             if file_name:
                 try:
-                    requests.delete(
+                    _SESSION.delete(
                         f"{GENAI_BASE_URL}/{file_name}",
                         headers={"x-goog-api-key": api_key},
                         timeout=15,
@@ -564,26 +645,29 @@ class GeminiService:
                 return voice.synthesize(_replace_known_latin_terms(spoken_text)), "audio/wav"
             return piper_english_tts.synthesize(spoken_text), "audio/wav"
 
-        model =_configured_value("GEMINI_TTS_MODEL", TTS_MODEL_DEFAULT)
+        model = _configured_value("GEMINI_TTS_MODEL", TTS_MODEL_DEFAULT)
         chosen_voice = voice or _configured_value("GEMINI_TTS_VOICE", TTS_VOICE_DEFAULT)
-        timeout = _timeout_seconds("GEMINI_TTS_TIMEOUT_SECONDS", 90)
-        response = requests.post(
-            f"{GENAI_BASE_URL}/interactions",
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "input": [
-                    {
-                        "type": "user_input",
-                        "content": [{"type": "text", "text": spoken_text}],
-                    }
-                ],
-                "response_format": {"type": "audio"},
-                "generation_config": {"speech_config": [{"voice": chosen_voice}]},
-            },
-            timeout=timeout,
-        )
+        # A spoken sentence that takes longer than this is better said by the local voice instead.
+        timeout = _timeout_seconds("GEMINI_TTS_TIMEOUT_SECONDS", 30)
+        # Gemini treats "<...>" in the text as an audio tag such as <laugh>; replies never mean that.
+        transcript = _speech_transcript(spoken_text)
+        style = tts_style()
+
+        def request_speech(with_style: bool):
+            return _SESSION.post(
+                f"{GENAI_BASE_URL}/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=_tts_request_body(model, transcript, chosen_voice, style if with_style else ""),
+                timeout=timeout,
+            )
+
+        response = request_speech(bool(style))
         data = _response_json(response)
+        if not response.ok and style and getattr(response, "status_code", None) == 400:
+            # A model that does not accept delivery notes: speak without one rather than fail.
+            print(f"WARN Gemini TTS rejected the style note ({_api_error(data, 'status 400')}); retrying without it.", flush=True)
+            response = request_speech(False)
+            data = _response_json(response)
         if not response.ok:
             raise _gemini_api_error(
                 response,
@@ -612,6 +696,47 @@ class GeminiService:
             part = audio_parts[-1]
             return _decode_tts_audio(part["data"], part.get("mime_type"))
         raise RuntimeError("Gemini speech response did not include audio output.")
+
+    def stream_speech(
+        self,
+        *,
+        api_key: str,
+        text: str,
+        voice: str | None = None,
+    ) -> Iterator[bytes]:
+        """Gemini speech delivered while it is generated: an iterator of 16-bit mono PCM chunks at
+        STREAM_SAMPLE_RATE. The browser starts playing the first chunk instead of waiting for the
+        whole sentence. Raises GeminiAPIError (or a requests error) before any audio when refused.
+        """
+        transcript = _speech_transcript(text)
+        if not any(char.isalnum() for char in transcript):
+            raise ValueError("The text has nothing to say.")
+        model = _configured_value("GEMINI_TTS_MODEL", TTS_MODEL_DEFAULT)
+        chosen_voice = voice or _configured_value("GEMINI_TTS_VOICE", TTS_VOICE_DEFAULT)
+        timeout = _timeout_seconds("GEMINI_TTS_TIMEOUT_SECONDS", 30)
+        style = tts_style()
+
+        def open_stream(with_style: bool):
+            return _SESSION.post(
+                f"{GENAI_BASE_URL}/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=_tts_request_body(model, transcript, chosen_voice, style if with_style else "", stream=True),
+                # (connect, read): the read timeout is the longest wait between two pieces of audio.
+                timeout=(10, timeout),
+                stream=True,
+            )
+
+        response = open_stream(bool(style))
+        if not response.ok and style and response.status_code == 400:
+            data = _response_json(response)
+            response.close()
+            print(f"WARN Gemini TTS rejected the style note ({_api_error(data, 'status 400')}); retrying without it.", flush=True)
+            response = open_stream(False)
+        if not response.ok:
+            data = _response_json(response)
+            response.close()
+            raise _gemini_api_error(response, data, f"Gemini speech streaming failed with status {response.status_code}.")
+        return _iter_stream_audio(response)
 
 
 gemini_service = GeminiService()
